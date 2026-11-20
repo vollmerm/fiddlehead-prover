@@ -253,6 +253,11 @@ def _replace_terms(term: Term, term_to_var: Dict[Term, Var]) -> Term:
     raise TypeError(f"Unsupported term type: {type(term)!r}")
 
 
+# Logical connectives are never destructors: abstracting ``eq(f(x), x)`` to a
+# fresh variable would discard the goal's structure entirely.
+_LOGICAL_SYMBOLS = frozenset({"eq", "neq", "if", "and", "or", "not"})
+
+
 def destructor_elim_clause(
     clause: "Clause",
     var: Var,
@@ -294,6 +299,7 @@ def destructor_elim_clause(
                 if (
                     symbol not in constructor_symbols
                     and symbol not in base_symbols
+                    and symbol not in _LOGICAL_SYMBOLS
                     and any(arg == var for arg in args)
                     and term not in seen
                 ):

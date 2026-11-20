@@ -24,3 +24,11 @@ jobs:
 
       - name: Run pytest
         run: python -m pytest -q
+
+      - name: Run examples
+        run: |
+          python -m pip install -e .
+          for f in examples/*.py; do
+            echo "== $f"
+            python "$f" > /dev/null || exit 1
+          done

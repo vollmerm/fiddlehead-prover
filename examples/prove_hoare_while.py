@@ -827,15 +827,20 @@ def main() -> None:
     print(f"Proved: {theorem_13_ok}\n")
 
     print("\n=== Theorem 14: Execution of repeated assignment ===")
-    print("exec(repeat_set(m, n), put(s, x=m)) = put(s, x=m)")
-    print("Proof by induction on n:\n")
+    print("get(exec(repeat_set(m, n), put(s, x=m)), x) = some(m)")
+    print("Proof by induction on n, with the IH generalized over the state s:\n")
+    # Maps are free put-terms here, so exec(...) is put(put(s,x,m),x,m), not
+    # literally put(s,x,m); we state the theorem observationally via get.
+    # In the step case the state passed to the recursive call is
+    # put(put(s,x,m),x,m), so the IH must hold for *every* s: s occurs only
+    # in the goal, so induction generalizes it automatically.
 
     m_repeat_nat = V("m_repeat_nat", "Nat")
     theorem_14_goal = Clause(
         (),
         eq(
-            exec_cmd(repeat_set(m_repeat_nat, n), put(s, x_id, m_repeat_nat)),
-            put(s, x_id, m_repeat_nat),
+            get(exec_cmd(repeat_set(m_repeat_nat, n), put(s, x_id, m_repeat_nat)), x_id),
+            some(m_repeat_nat),
         ),
         (),
     )
@@ -843,16 +848,11 @@ def main() -> None:
     session = ProofSession(theorem_14_goal, engine)
     session.activate_scope("imp_def")
     session.induct(n)
-    session.rewrite_first("def-repeat_set_zero")
-    session.rewrite_first("exec_skip")
     session.simp()
     session.rewrite_first("def-repeat_set.0")
-    session.rewrite_first("exec_seq")
-    session.rewrite_first("exec_assign")
-    session.rewrite_first("IH.0")
+    # simp unfolds exec/seq/assign and then rewrites with IH.0 instantiated at
+    # s := put(s, x, m), closing the step case.
     session.simp()
-    if session.goals:
-        session.exact()
     theorem_14_ok = session.qed()
     print(f"Proved: {theorem_14_ok}\n")
 

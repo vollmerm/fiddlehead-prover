@@ -91,6 +91,21 @@ def main() -> None:
 
     goal_mul_add = Clause((), eq(zmul(x, zadd(y, z1)), zadd(zmul(x, y), x)))
 
+    # The zsucc step case reduces to  1 + t = zsucc(t)  for an abstract t,
+    # which no int_theory rule covers, so we prove it first as a lemma.
+    # The lemma is stated in normal form: z1 rewrites to zint(S(0), 0), so a
+    # left-hand side mentioning z1 would never match anything.
+    one = App("zint", S(zero), zero)
+    zadd_one = Clause((), eq(zadd(one, y), zsucc(y)))
+    lemma_result = prove_checked(zadd_one, engine, var=y, scheme=int_scheme)
+    assert lemma_result.certificate is not None, lemma_result.reason
+    env = get_theorem_environment(engine)
+    env.register_lemma(Lemma("zadd-one", zadd_one, lemma_result.certificate))
+    env.register_lemma_rewrite("zadd-one", scope="int-helper-lemmas")
+    env.activate_scope("int-helper-lemmas")
+    print("\n=== Helper lemma ===")
+    print("Proved:", zadd_one.goal)
+
     norm_mul_add = normalize(goal_mul_add.goal, engine)
     print(f"\n=== Normalization alone ===")
     print(f"Goal after normalize: {norm_mul_add}")

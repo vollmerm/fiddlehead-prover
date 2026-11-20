@@ -66,17 +66,19 @@ groups:
 1. Substitutions such as `x = 0` or `ys = nil`, where one side is a bare
    variable.
 2. Ground equalities such as `0 = S(0)`, where both sides are closed terms.
-3. Rewrite equalities such as induction hypotheses, which need matching before
-   they can be used.
+3. Rewrite equalities such as `f(x) = g(y)`, between non-ground compound
+   terms.
 
 Substitutions and ground equalities go into union-find congruence closure
-(`EqClasses`). Rewrite equalities are instead oriented into local schematic
-rewrite rules.
+(`EqClasses`). Rewrite equalities are oriented into local rewrite rules whose
+variables are all *rigid*. A clause's free variables denote fixed values, so
+the assumption `f(y) = 0` says something about that `y`, not about every `y`.
+Induction hypotheses are kept separately in `Clause.ihs` (see Induction),
+because they are the one kind of hypothesis that may be schematic.
 
 The split lets each kind of equality do the job it is suited for: `x = t` acts
 like a local binding, closed equalities feed congruence-based
-canonicalization, and non-ground facts such as induction hypotheses stay
-usable as rewrites.
+canonicalization, and non-ground facts stay usable as rewrites.
 
 After loading substitutions and ground equalities, the prover builds
 equivalence classes with union-find and closes them under congruence:
@@ -181,7 +183,21 @@ Induction is explicit and driven by induction schemes:
 
 - `InductionScheme` describes the base cases and constructors
 - `induction_branches(...)` generates the resulting obligations
-- step cases include induction hypotheses as assumptions
+- step cases carry induction hypotheses in `Clause.ihs` as conditional
+  rewrite rules (see below)
+
+For a clause `H |- G` and induction variable `x`, the induction motive is
+`P(x) = forall y. (H_x -> G)`:
+
+- `H_x` are the assumptions and disequalities that mention `x`. They become
+  *conditions* of the IH, instantiated at the recursive argument, so the IH
+  only fires once they are re-established.
+- Variables that occur in any assumption stay fixed (`Rule.rigid`).
+- Variables that occur only in the goal (`y`) are generalized. They are renamed
+  apart (`y_gen_0`) and act as pattern variables, so the IH can be used at a
+  different `y` than the conclusion's.
+- The fresh recursive argument (`x_ih_0`) is always rigid. The IH is about
+  that value only.
 
 Within the waterfall, induction comes late rather than first.
 Passing `var=` (and optionally `scheme=`) to `prove(...)` fixes the induction

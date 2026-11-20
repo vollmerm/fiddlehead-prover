@@ -561,8 +561,14 @@ class TestInductionHypotheses:
         ihs = session.list_ihs()
         assert "IH.0" in ihs
 
+        # The IH is about the recursive argument, so it only applies once the
+        # step goal has been unfolded to expose append(xs_ih, nil).
+        with pytest.raises(ValueError):
+            session.rewrite_first("IH.0")
+        session.rewrite_first("theory.core.list.append-cons")
         session.rewrite_first("IH.0")
-        assert session.current_goal() is not None
+        session.exact()
+        assert session.qed()
 
     def test_unknown_ih_raises(self, session_env: dict) -> None:
         """Should raise error for unknown IH name."""

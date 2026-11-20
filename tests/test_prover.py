@@ -272,10 +272,13 @@ def test_induction_branches_and_proofs(env) -> None:  # type: ignore
     assert len(branches) == 2
     assert str(branches[0].goal) == "eq(add(0, 0), 0)"
     assert str(branches[1].goal) == "eq(add(S(x_ih_0), 0), S(x_ih_0))"
-    assert len(branches[1].assumptions) == 1
-    ih_l, ih_r = branches[1].assumptions[0]
-    assert str(ih_l) == "add(x_ih_0, 0)"
-    assert str(ih_r) == "x_ih_0"
+    assert branches[1].assumptions == ()
+    assert len(branches[1].ihs) == 1
+    ih = branches[1].ihs[0]
+    assert str(ih.lhs) == "add(x_ih_0, 0)"
+    assert str(ih.rhs) == "x_ih_0"
+    assert ih.conditions == ()
+    assert V("x_ih_0", "Nat") in ih.rigid
 
     assert prove(
         clause4, engine, var=x, scheme=nat_scheme, depth=8, induction_depth=1
@@ -305,10 +308,10 @@ def test_induction_branches_and_proofs(env) -> None:  # type: ignore
         str(list_branches[1].goal)
         == "eq(append(cons(xs_cons_arg_0, xs_ih_0), nil), cons(xs_cons_arg_0, xs_ih_0))"
     )
-    assert len(list_branches[1].assumptions) == 1
-    ih_l2, ih_r2 = list_branches[1].assumptions[0]
-    assert str(ih_l2) == "append(xs_ih_0, nil)"
-    assert str(ih_r2) == "xs_ih_0"
+    assert len(list_branches[1].ihs) == 1
+    ih2 = list_branches[1].ihs[0]
+    assert str(ih2.lhs) == "append(xs_ih_0, nil)"
+    assert str(ih2.rhs) == "xs_ih_0"
 
     assert prove(
         list_goal, engine, var=xs, scheme=list_scheme, depth=10, induction_depth=1
@@ -756,15 +759,15 @@ def test_theorem_scopes_and_tactics(env) -> None:  # type: ignore
     sess_ih_keep = ProofSession(assoc_goal2, env["engine"])
     sess_ih_keep.induct(xs, scheme=list_scheme)
     sess_ih_keep.simp()
-    assert len(sess_ih_keep.assumptions()) >= 1
+    assert len(sess_ih_keep.list_ihs()) >= 1
     sess_ih_keep.simp()
     assert sess_ih_keep.qed()
 
     sess_ih_drop = ProofSession(assoc_goal2, env["engine"])
     sess_ih_drop.induct(xs, scheme=list_scheme)
     sess_ih_drop.simp()
-    assert len(sess_ih_drop.assumptions()) >= 1
-    sess_ih_drop.keep_assumptions([])
+    assert len(sess_ih_drop.list_ihs()) >= 1
+    sess_ih_drop.keep_assumptions([], keep_ihs=False)
     sess_ih_drop.simp()
     assert sess_ih_drop.goals is not None
     current = sess_ih_drop.current_goal()

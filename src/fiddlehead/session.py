@@ -2,9 +2,17 @@ from __future__ import annotations
 
 """Interactive proof-session API built on checked proof primitives."""
 
+from dataclasses import replace
 from typing import Dict, Optional, Tuple
 
-from .kernel import Engine, InductionScheme, Rule, SortSignature, is_ground
+from .kernel import (
+    Engine,
+    InductionScheme,
+    Rule,
+    SortSignature,
+    is_ground,
+    term_vars,
+)
 from .proof import (
     Clause,
     _check_exact_step,
@@ -163,20 +171,28 @@ class ProofSession:
             self._ih_rules = {}
 
     def _extract_ih_rules(self, clause: Clause) -> Dict[str, Rule]:
-        """Extract induction hypothesis rules from clause assumptions.
+        """Collect the clause's hypotheses usable as rewrite rules.
 
-        IH criteria: an assumption is an IH if:
-        - Both sides are non-ground (not a ground equality)
-        - It's an equality that came from the induction step
+        * ``IH.<i>``: induction hypotheses and applied lemmas (``clause.ihs``).
+          These are schematic in their non-rigid variables.
+        * ``H.<i>``: non-ground assumptions. Their variables are the clause's
+          fixed unknowns, so they are rigid and only rewrite exact occurrences.
         """
         rules: Dict[str, Rule] = {}
         counter = 0
-        for lhs, rhs in clause.assumptions:
+        for ih in clause.ihs:
+            if ih.name is not None and ih.name.startswith("lemma."):
+                rules[ih.name] = ih
+                continue
+            rules[f"IH.{counter}"] = ih
+            counter += 1
+        for index, (lhs, rhs) in enumerate(clause.assumptions):
             if is_ground(lhs) and is_ground(rhs):
                 continue
-            rule = Rule(lhs, rhs, skip_decrease_check=True)
-            rules[f"IH.{counter}"] = rule
-            counter += 1
+            rigid = term_vars(lhs) | term_vars(rhs)
+            rules[f"H.{index}"] = Rule(
+                lhs, rhs, skip_decrease_check=True, rigid=rigid
+            )
         return rules
 
     def assumptions(self) -> Tuple[Tuple[Term, Term], ...]:
@@ -187,8 +203,13 @@ class ProofSession:
             return ()
         return goal.assumptions
 
-    def keep_assumptions(self, indices: list[int]) -> None:
-        """Retain only selected assumptions on the current goal."""
+    def keep_assumptions(self, indices: list[int], keep_ihs: bool = True) -> None:
+        """Retain only selected assumptions on the current goal.
+
+        Dropping hypotheses is always sound (the remaining goal is stronger).
+        Pass ``keep_ihs=False`` to also drop induction hypotheses and applied
+        lemmas.
+        """
 
         goal = self.current_goal()
         if goal is None:
@@ -199,7 +220,11 @@ class ProofSession:
             if index < 0 or index >= len(assumptions):
                 raise ValueError(f"Assumption index out of range: {index}")
             chosen.append(assumptions[index])
-        next_goal = Clause(tuple(chosen), goal.goal, goal.disequalities)
+        next_goal = replace(
+            goal,
+            assumptions=tuple(chosen),
+            ihs=goal.ihs if keep_ihs else (),
+        )
         self._record(
             "session-keep-assumptions",
             goal,
@@ -615,7 +640,12 @@ class ProofSession:
         self.theory.register_lemma(lemma, depth=depth, induction_depth=induction_depth)
 
     def apply_lemma(self, name: str) -> None:
-        """Add a lemma equality as a new assumption on the current goal."""
+        """Add a proved lemma to the current goal as a schematic hypothesis.
+
+        The lemma's variables are universally quantified, so it is added as a
+        rule named ``lemma.<name>`` whose variables are all pattern variables
+        (not as a plain assumption, whose variables would be rigid).
+        """
 
         if not self.goals:
             raise ValueError("No goals left.")
@@ -626,11 +656,10 @@ class ProofSession:
         eq_goal = goal_equality(lemma.clause.goal)
         if eq_goal is None:
             raise ValueError(f"Lemma {name} does not have an equality goal.")
-        next_goal = Clause(
-            original.assumptions + (eq_goal,),
-            original.goal,
-            original.disequalities,
+        lemma_rule = Rule(
+            eq_goal[0], eq_goal[1], skip_decrease_check=True, name=f"lemma.{name}"
         )
+        next_goal = replace(original, ihs=original.ihs + (lemma_rule,))
         self._record(
             "session-apply-lemma",
             original,

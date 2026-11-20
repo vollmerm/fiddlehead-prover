@@ -7,7 +7,7 @@ simplifies goals, splits conditional branches, optionally performs induction,
 and can produce/check compact proof certificates.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
 from .kernel import (
@@ -19,7 +19,11 @@ from .kernel import (
     get_induction_scheme,
     is_ground,
     make_engine,
+    match_rule,
     normalize,
+    orient_equality,
+    rule_vars,
+    term_vars,
     var_matches_scheme,
 )
 from .syntax import App, Fun, Term, V, Var, apply_subst, false, match, true
@@ -37,16 +41,32 @@ from .select_induction import _vars_in_clause, choose_induction_var
 
 @dataclass(frozen=True)
 class Clause:
-    """A goal with local equality and disequality assumptions."""
+    """A goal with local equality and disequality assumptions.
+
+    Free variables are implicitly universally quantified over the whole
+    clause: ``assumptions`` and ``disequalities`` constrain the *same* fixed
+    values that the ``goal`` talks about.
+
+    ``ihs`` holds induction hypotheses as conditional rewrite rules. Unlike
+    assumptions, an IH may be schematic: its non-``rigid`` variables were
+    generalized by the induction and may be instantiated freely, provided the
+    rule's ``conditions`` hold for that instance.
+    """
 
     assumptions: Tuple[Tuple[Term, Term], ...]
     goal: Term
     disequalities: Tuple[Tuple[Term, Term], ...] = ()
+    ihs: Tuple[Rule, ...] = ()
+
+
+def _clause_context(clause: Clause) -> Context:
+    return _build_context(clause.assumptions, clause.disequalities, clause.ihs)
 
 
 def _build_context(
     assumptions: Tuple[Tuple[Term, Term], ...],
     disequalities: Tuple[Tuple[Term, Term], ...],
+    ihs: Tuple[Rule, ...] = (),
 ) -> Context:
     """Classify clause assumptions into substitutions, ground equalities, and rewrite rules.
 
@@ -72,6 +92,7 @@ def _build_context(
         ground_equalities=tuple(ground_equalities),
         rewrite_equalities=tuple(rewrite_equalities),
         disequalities=disequalities,
+        ih_rules=ihs,
     )
 
 
@@ -99,11 +120,39 @@ def vars_in_clause(clause: Clause) -> set[str]:
     for left, right in clause.disequalities:
         names |= vars_in_term(left)
         names |= vars_in_term(right)
+    for ih in clause.ihs:
+        names |= {v.name for v in rule_vars(ih)}
     return names
 
 
+def _subst_ih(ih: Rule, subst: dict[Var, Term]) -> Rule:
+    """Instantiate the rigid (clause-level) variables of an IH rule.
+
+    Flexible variables are bound by the IH's implicit quantifier and are
+    always fresh, so the substitution is restricted to rigid variables.
+    """
+
+    restricted = {v: t for v, t in subst.items() if v in ih.rigid}
+    if not restricted:
+        return ih
+    rigid: set[Var] = set()
+    for v in ih.rigid:
+        rigid |= term_vars(apply_subst(v, restricted))
+    return Rule(
+        apply_subst(ih.lhs, restricted),
+        apply_subst(ih.rhs, restricted),
+        tuple(
+            (apply_subst(left, restricted), apply_subst(right, restricted))
+            for left, right in ih.conditions
+        ),
+        skip_decrease_check=True,
+        name=ih.name,
+        rigid=frozenset(rigid),
+    )
+
+
 def instantiate_clause(clause: Clause, subst: dict[Var, Term]) -> Clause:
-    """Apply a substitution across assumptions and goal."""
+    """Apply a substitution across assumptions, goal, and IH rules."""
 
     assumptions = tuple(
         (apply_subst(left, subst), apply_subst(right, subst))
@@ -113,7 +162,8 @@ def instantiate_clause(clause: Clause, subst: dict[Var, Term]) -> Clause:
         (apply_subst(left, subst), apply_subst(right, subst))
         for left, right in clause.disequalities
     )
-    return Clause(assumptions, apply_subst(clause.goal, subst), disequalities)
+    ihs = tuple(_subst_ih(ih, subst) for ih in clause.ihs)
+    return Clause(assumptions, apply_subst(clause.goal, subst), disequalities, ihs)
 
 
 def goal_equality(goal: Term) -> Optional[Tuple[Term, Term]]:
@@ -140,29 +190,95 @@ def fresh_var(base: str, used_names: set[str], sort: Optional[str] = None) -> Va
 def induction_branches(
     clause: Clause, var: Var, scheme: InductionScheme
 ) -> list[Clause]:
-    """Generate base and step obligations for an induction application."""
+    """Generate base and step obligations for an induction application.
+
+    The clause ``H(x, z) |- G(x, z, y)`` is proved by induction on ``x`` with
+    the motive ``P(x) = forall y. (H_x(x, z) -> G(x, z, y))`` where
+
+    * ``H_x`` are the assumptions/disequalities that mention ``x`` (they become
+      *conditions* of the IH, instantiated at the recursive argument);
+    * ``z`` are variables occurring in some assumption, disequality, or IH:
+      they stay fixed (rigid) in the IH;
+    * ``y`` are the remaining variables, which occur only in the goal: they
+      are generalized, i.e. become pattern variables of the IH rule.
+
+    Assumptions that do not mention ``x`` are unchanged by the instantiation
+    and remain available as ordinary hypotheses. Existing IH rules that
+    mention ``x`` are dropped (weakening is always sound); the rest are kept.
+    """
 
     if not var_matches_scheme(var, scheme):
         return []
 
-    used = vars_in_clause(clause).copy()
-    branches: list[Clause] = []
+    goal_eq = goal_equality(clause.goal)
+    if goal_eq is None and scheme.constructors:
+        return []
 
+    used = vars_in_clause(clause).copy()
+    kept_ihs = tuple(ih for ih in clause.ihs if var not in rule_vars(ih))
+    base_clause = replace(clause, ihs=kept_ihs)
+
+    hyp_vars: set[Var] = set()
+    for left, right in clause.assumptions + clause.disequalities:
+        hyp_vars |= term_vars(left) | term_vars(right)
+    for ih in kept_ihs:
+        hyp_vars |= ih.rigid
+    hyp_vars.discard(var)
+    goal_only = sorted(
+        (v for v in term_vars(clause.goal) if v not in hyp_vars and v != var),
+        key=lambda v: v.name,
+    )
+
+    conditions: list[Tuple[Term, Term]] = []
+    for left, right in clause.assumptions:
+        if var in term_vars(left) or var in term_vars(right):
+            conditions.append((left, right))
+    for left, right in clause.disequalities:
+        if var in term_vars(left) or var in term_vars(right):
+            conditions.append((App("eq", left, right), false))
+
+    branches: list[Clause] = []
     for base in scheme.base_terms:
-        branches.append(instantiate_clause(clause, {var: base}))
+        branches.append(instantiate_clause(base_clause, {var: base}))
 
     for constructor in scheme.constructors:
         rec_vars = [
             fresh_var(f"{var.name}_ih", used, scheme.sort)
             for _ in constructor.recursive_positions
         ]
-        ih_assumptions: list[Tuple[Term, Term]] = []
-        for rec_var in rec_vars:
-            ih_goal = instantiate_clause(clause, {var: rec_var}).goal
-            eq_goal = goal_equality(ih_goal)
-            if eq_goal is None:
-                return []
-            ih_assumptions.append(eq_goal)
+        new_ihs: list[Rule] = []
+        for index, rec_var in enumerate(rec_vars):
+            # Rename generalized variables apart so they are visibly bound.
+            renaming: dict[Var, Term] = {var: rec_var}
+            for y in goal_only:
+                renaming[y] = fresh_var(f"{y.name}_gen", used, y.sort)
+            assert goal_eq is not None
+            lhs = apply_subst(goal_eq[0], renaming)
+            rhs = apply_subst(goal_eq[1], renaming)
+            conds = tuple(
+                (apply_subst(left, renaming), apply_subst(right, renaming))
+                for left, right in conditions
+            )
+            flexible = {renaming[y] for y in goal_only}
+            rigid = frozenset(
+                v
+                for v in term_vars(lhs)
+                | term_vars(rhs)
+                | frozenset().union(
+                    *(term_vars(l) | term_vars(r) for l, r in conds)
+                )
+                if v not in flexible
+            )
+            new_ihs.append(
+                Rule(
+                    lhs,
+                    rhs,
+                    conds,
+                    skip_decrease_check=True,
+                    name=f"IH.{index}",
+                    rigid=rigid,
+                )
+            )
 
         args: list[Term] = [
             fresh_var(f"{var.name}_{constructor.symbol}_arg", used)
@@ -172,16 +288,11 @@ def induction_branches(
             args[position] = rec_var
 
         step_term = App(constructor.symbol, *args)
-        step_clause = instantiate_clause(clause, {var: step_term})
-        branches.append(
-            Clause(
-                step_clause.assumptions + tuple(ih_assumptions),
-                step_clause.goal,
-                step_clause.disequalities,
-            )
-        )
+        step_clause = instantiate_clause(base_clause, {var: step_term})
+        branches.append(replace(step_clause, ihs=step_clause.ihs + tuple(new_ihs)))
 
     return branches
+
 
 
 def simplify_clause(clause: Clause, engine: Engine) -> Clause:
@@ -203,16 +314,17 @@ def simplify_clause_with_stages(
 
         assumptions = _simplify_assumptions(current.assumptions, engine)
         disequalities = _simplify_disequalities(current.disequalities, engine)
-        stage_clause = Clause(assumptions, current.goal, disequalities)
+        ihs = current.ihs
+        stage_clause = Clause(assumptions, current.goal, disequalities, ihs)
         stages.append(("assumptions", stage_clause))
 
         base_goal = _normalize_with_rules_only(stage_clause.goal, engine)
-        stage_clause = Clause(assumptions, base_goal, disequalities)
+        stage_clause = Clause(assumptions, base_goal, disequalities, ihs)
         stages.append(("rule-goal", stage_clause))
 
         local_engine = make_engine(
             rules=engine.rules,
-            ctx=_build_context(assumptions, disequalities),
+            ctx=_build_context(assumptions, disequalities, ihs),
             trace=engine.trace,
             fuel=engine.fuel,
             config=engine.config,
@@ -222,12 +334,12 @@ def simplify_clause_with_stages(
             sort_arities=engine.sort_arities,
         )
         contextual_goal = normalize(base_goal, local_engine)
-        stage_clause = Clause(assumptions, contextual_goal, disequalities)
+        stage_clause = Clause(assumptions, contextual_goal, disequalities, ihs)
         stages.append(("context-goal", stage_clause))
 
         eq_goal = goal_equality(contextual_goal)
         if eq_goal is not None and local_engine.holds(eq_goal[0], eq_goal[1]):
-            stage_clause = Clause(assumptions, true, disequalities)
+            stage_clause = Clause(assumptions, true, disequalities, ihs)
             stages.append(("context-solved", stage_clause))
 
         if clause_solved(stage_clause):
@@ -372,13 +484,52 @@ def fertilize_clause(clause: Clause, engine: Engine) -> Optional[Clause]:
             new_goal = _subst_term(clause.goal, from_term, to_term)
             if new_goal == clause.goal:
                 continue
-            candidate = Clause(clause.assumptions, new_goal, clause.disequalities)
+            candidate = replace(clause, goal=new_goal)
             simplified = simplify_clause(candidate, engine)
             if clause_solved(simplified):
                 return simplified
             if simplified.goal != clause.goal:
                 return simplified
+
+    # Cross-fertilization with induction hypotheses: use the IH equation in
+    # either direction, instantiating its flexible variables by matching.
+    local: Optional[Engine] = None
+    for ih in clause.ihs:
+        for pattern, replacement in ((ih.lhs, ih.rhs), (ih.rhs, ih.lhs)):
+            if isinstance(pattern, Var):
+                continue
+            directed = Rule(
+                pattern,
+                replacement,
+                ih.conditions,
+                skip_decrease_check=True,
+                rigid=ih.rigid,
+            )
+            if ih.conditions and local is None:
+                local = _local_engine_for_clause(clause, engine)
+            new_goal = _replace_matching(clause.goal, directed, local)
+            if new_goal == clause.goal:
+                continue
+            simplified = simplify_clause(replace(clause, goal=new_goal), engine)
+            if clause_solved(simplified) or simplified.goal != clause.goal:
+                return simplified
     return None
+
+
+def _replace_matching(term: Term, rule: Rule, local: Optional[Engine]) -> Term:
+    """Replace every subterm matching ``rule`` (outermost first)."""
+
+    subst = match_rule(rule, term)
+    if subst is not None and (
+        not rule.conditions
+        or (local is not None and local.conditions_hold(rule.conditions, subst))
+    ):
+        return apply_subst(rule.rhs, subst)
+    if isinstance(term, Fun):
+        new_args = tuple(_replace_matching(arg, rule, local) for arg in term.args)
+        if new_args != term.args:
+            return Fun(term.symbol, new_args)
+    return term
 
 
 def _matching_subterms(
@@ -446,7 +597,7 @@ def forward_chain_clause(clause: Clause, engine: Engine) -> Optional[Clause]:
 
     if not additions:
         return None
-    return Clause(clause.assumptions + tuple(additions), clause.goal, clause.disequalities)
+    return replace(clause, assumptions=clause.assumptions + tuple(additions))
 
 
 def split_clause(clause: Clause) -> list[Clause]:
@@ -457,28 +608,28 @@ def split_clause(clause: Clause) -> list[Clause]:
             match cond:
                 case Fun("eq", (left, right)):
                     return [
-                        Clause(
-                            clause.assumptions + ((left, right),),
-                            then_branch,
-                            clause.disequalities,
+                        replace(
+                            clause,
+                            assumptions=clause.assumptions + ((left, right),),
+                            goal=then_branch,
                         ),
-                        Clause(
-                            clause.assumptions,
-                            else_branch,
-                            clause.disequalities + ((left, right),),
+                        replace(
+                            clause,
+                            goal=else_branch,
+                            disequalities=clause.disequalities + ((left, right),),
                         ),
                     ]
                 case _:
                     return [
-                        Clause(
-                            clause.assumptions + ((cond, true),),
-                            then_branch,
-                            clause.disequalities,
+                        replace(
+                            clause,
+                            assumptions=clause.assumptions + ((cond, true),),
+                            goal=then_branch,
                         ),
-                        Clause(
-                            clause.assumptions + ((cond, false),),
-                            else_branch,
-                            clause.disequalities,
+                        replace(
+                            clause,
+                            assumptions=clause.assumptions + ((cond, false),),
+                            goal=else_branch,
                         ),
                     ]
         case _:
@@ -914,7 +1065,7 @@ class ProofCertificate:
 def _local_engine_for_clause(clause: Clause, engine: Engine) -> Engine:
     return make_engine(
         rules=engine.rules,
-        ctx=_build_context(clause.assumptions, clause.disequalities),
+        ctx=_clause_context(clause),
         trace=engine.trace,
         fuel=engine.fuel,
         config=engine.config,
@@ -969,7 +1120,7 @@ def _goal_holds_in_assumptions(clause: Clause, engine: Engine) -> bool:
 
 def _check_exact_step(clause: Clause, engine: Engine) -> Clause:
     if clause_solved(clause) or _goal_holds_in_assumptions(clause, engine):
-        return Clause(clause.assumptions, true, clause.disequalities)
+        return replace(clause, goal=true)
     raise ValueError("Goal is not solved and does not follow from assumptions.")
 
 
@@ -979,7 +1130,7 @@ def _check_rewrite_step(clause: Clause, rule: Rule, engine: Engine) -> Clause:
     rewritten = local.rewrite_once(clause.goal, rule)
     if rewritten is None:
         raise ValueError("Rewrite rule does not apply to current goal.")
-    out = Clause(clause.assumptions, rewritten, clause.disequalities)
+    out = replace(clause, goal=rewritten)
     _validate_clause_sorts(out, engine, "rewrite result")
     return out
 
@@ -1047,7 +1198,7 @@ def _check_rewrite_first_step(clause: Clause, rule: Rule, engine: Engine) -> Cla
     rewritten = _rewrite_first_subterm(clause.goal, rule, local)
     if rewritten is None:
         raise ValueError("Rewrite rule does not apply to current goal or its subterms.")
-    out = Clause(clause.assumptions, rewritten, clause.disequalities)
+    out = replace(clause, goal=rewritten)
     _validate_clause_sorts(out, engine, "rewrite result")
     return out
 
@@ -1057,7 +1208,7 @@ def _check_rewrite_many_step(clause: Clause, rule: Rule, engine: Engine) -> Clau
     _validate_rule_sorts(rule, engine, "rewrite step")
     local = _local_engine_for_clause(clause, engine)
     rewritten = _rewrite_all_subterms(clause.goal, rule, local)
-    out = Clause(clause.assumptions, rewritten, clause.disequalities)
+    out = replace(clause, goal=rewritten)
     _validate_clause_sorts(out, engine, "rewrite result")
     return out
 

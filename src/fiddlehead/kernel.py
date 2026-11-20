@@ -9,7 +9,15 @@ modules build on this engine.
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import ContextManager, Dict, Iterator, Optional, TYPE_CHECKING, Tuple
+from typing import (
+    ContextManager,
+    Dict,
+    FrozenSet,
+    Iterator,
+    Optional,
+    TYPE_CHECKING,
+    Tuple,
+)
 
 from .syntax import (
     App,
@@ -54,6 +62,11 @@ class Rule:
         name: Optional human-readable name. Theory installation registers the
             rule as ``theory.<theory-name>.<name>`` instead of a bare index.
             Ignored by rule equality and hashing.
+        rigid: Variables that are *not* pattern variables. Matching only
+            succeeds where a rigid variable lines up with itself. Contextual
+            rules (clause assumptions, induction hypotheses) use this so that
+            free variables of the clause, which denote fixed unknown values,
+            are never instantiated.
     """
 
     lhs: Term
@@ -61,6 +74,39 @@ class Rule:
     conditions: Tuple[Tuple[Term, Term], ...] = ()
     skip_decrease_check: bool = False
     name: Optional[str] = field(default=None, compare=False)
+    rigid: FrozenSet[Var] = frozenset()
+
+
+def term_vars(term: Term) -> FrozenSet[Var]:
+    """Return the set of variables occurring in ``term``."""
+
+    out: set[Var] = set()
+    stack = [term]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Var):
+            out.add(current)
+        elif isinstance(current, Fun):
+            stack.extend(current.args)
+    return frozenset(out)
+
+
+def rule_vars(rule: Rule) -> FrozenSet[Var]:
+    """Return every variable occurring in a rule (sides and conditions)."""
+
+    out = set(term_vars(rule.lhs)) | set(term_vars(rule.rhs))
+    for left, right in rule.conditions:
+        out |= term_vars(left) | term_vars(right)
+    return frozenset(out)
+
+
+def match_rule(rule: Rule, term: Term) -> Optional[Dict[Var, Term]]:
+    """Match ``rule.lhs`` against ``term`` honouring ``rule.rigid``."""
+
+    if not rule.rigid:
+        return match(rule.lhs, term)
+    initial: Dict[Var, Term] = {v: v for v in rule.rigid}
+    return match(rule.lhs, term, initial)
 
 
 class RuleIndex:
@@ -120,14 +166,33 @@ class Context:
     - substitutions: equalities where at least one side is a bare variable (x = t)
       These act as local bindings and go into EqClasses for substitution behavior.
     - ground_equalities: equalities with no variables, used for EqClasses congruence closure
-    - rewrite_equalities: equalities requiring matching to apply (f(x) = g(x), IH-style)
-      These become rewrite rules but do NOT go into EqClasses.
+    - rewrite_equalities: non-ground equalities between compound terms
+      (f(x) = g(y)). These become *rigid* rewrite rules: their variables are
+      the clause's fixed unknowns, so they only rewrite exact occurrences.
+    - ih_rules: induction hypotheses as conditional rules whose flexible
+      (pattern) variables are exactly those generalized by the induction.
+
+    Rewrite equalities and IH rules do NOT go into EqClasses.
     """
 
     substitutions: Tuple[Tuple[Term, Term], ...] = ()
     ground_equalities: Tuple[Tuple[Term, Term], ...] = ()
     rewrite_equalities: Tuple[Tuple[Term, Term], ...] = ()
     disequalities: Tuple[Tuple[Term, Term], ...] = ()
+    ih_rules: Tuple[Rule, ...] = ()
+
+    def is_empty(self) -> bool:
+        return not (
+            self.substitutions
+            or self.ground_equalities
+            or self.rewrite_equalities
+            or self.disequalities
+            or self.ih_rules
+        )
+
+
+BACKCHAIN_LIMIT = 4
+
 
 @dataclass
 class EngineConfig:
@@ -328,18 +393,40 @@ def _build_eq_classes(ctx: Context, extra_terms: Tuple[Term, ...] = ()) -> EqCla
 def _schematic_rules(ctx: Context, config: EngineConfig) -> Iterator[Rule]:
     """Yield rewrite rules from context equalities that require pattern matching.
 
-    Induction hypothesis rules and lemmas are oriented into rules and marked
-    to skip the decrease check, since the heuristic may incorrectly reject them.
+    Context equalities are oriented into rules and marked to skip the decrease
+    check. Every variable in them is rigid: a clause assumption ``f(x) = g(x)``
+    states a fact about the fixed (implicitly universally quantified) value
+    ``x``, not ``forall x``, so it must only rewrite literal occurrences.
     """
     for lhs, rhs in ctx.rewrite_equalities:
-        if _decreases(config, lhs, rhs):
-            yield Rule(lhs, rhs, skip_decrease_check=True)
-        elif _decreases(config, rhs, lhs):
-            yield Rule(rhs, lhs, skip_decrease_check=True)
-        elif _term_key(lhs) <= _term_key(rhs):
-            yield Rule(rhs, lhs, skip_decrease_check=True)
+        rigid = term_vars(lhs) | term_vars(rhs)
+        left, right = orient_equality(config, lhs, rhs)
+        yield Rule(left, right, skip_decrease_check=True, rigid=rigid)
+    for ih in ctx.ih_rules:
+        left, right = orient_equality(config, ih.lhs, ih.rhs)
+        if left is ih.lhs:
+            yield ih
         else:
-            yield Rule(lhs, rhs, skip_decrease_check=True)
+            yield Rule(
+                left,
+                right,
+                ih.conditions,
+                skip_decrease_check=True,
+                name=ih.name,
+                rigid=ih.rigid,
+            )
+
+
+def orient_equality(config: EngineConfig, lhs: Term, rhs: Term) -> Tuple[Term, Term]:
+    """Orient an equality for use as a contextual rewrite (LPO, then key order)."""
+
+    if _decreases(config, lhs, rhs):
+        return lhs, rhs
+    if _decreases(config, rhs, lhs):
+        return rhs, lhs
+    if _term_key(lhs) <= _term_key(rhs):
+        return rhs, lhs
+    return lhs, rhs
 
 
 def _ac_normalize(config: EngineConfig, term: Term) -> Term:
@@ -510,6 +597,7 @@ class Engine:
         self.memo: Dict[Term, Term] = {}
         self.eq_classes: Optional[EqClasses] = None
         self._var_intern: Dict[Tuple[str, Optional[str]], Var] = {}
+        self._backchain_depth = 0
         for index, rule in enumerate(self.rules):
             _validate_rule_sorts(rule, self, f"rule[{index}]")
 
@@ -577,15 +665,26 @@ class Engine:
     def conditions_hold(
         self, conditions: Tuple[Tuple[Term, Term], ...], subst: Dict[Var, Term]
     ) -> bool:
-        for left, right in conditions:
-            if not self.holds(apply_subst(left, subst), apply_subst(right, subst)):
-                return False
-        return True
+        # Relieving a condition can itself require conditional rewriting; bound
+        # the nesting (ACL2's backchain limit) so conditional rules whose
+        # hypotheses mention their own left-hand side cannot recurse forever.
+        if self._backchain_depth >= BACKCHAIN_LIMIT:
+            return False
+        saved_memo = self.memo
+        self._backchain_depth += 1
+        try:
+            for left, right in conditions:
+                if not self.holds(apply_subst(left, subst), apply_subst(right, subst)):
+                    return False
+            return True
+        finally:
+            self._backchain_depth -= 1
+            self.memo = saved_memo
 
     def rewrite_once(self, term: Term, rule: Rule) -> Optional[Term]:
         """Apply one rule instance at the term root, if possible."""
 
-        subst = match(rule.lhs, term)
+        subst = match_rule(rule, term)
         if subst is None:
             return None
         if rule.conditions and not self.conditions_hold(rule.conditions, subst):
@@ -657,12 +756,7 @@ class Engine:
 
         original = term
         original_is_ground = is_ground(original)
-        context_free = not (
-            self.ctx.substitutions
-            or self.ctx.ground_equalities
-            or self.ctx.rewrite_equalities
-            or self.ctx.disequalities
-        )
+        context_free = self.ctx.is_empty()
         self._ensure_eq_classes(term)
 
         for _ in range(self.fuel):
@@ -692,14 +786,7 @@ class Engine:
 
         saved_ctx = self.ctx
         saved_eq = self.eq_classes
-        saved_memo = (
-            self.memo
-            if ctx.substitutions
-            or ctx.ground_equalities
-            or ctx.rewrite_equalities
-            or ctx.disequalities
-            else None
-        )
+        saved_memo = None if ctx.is_empty() else self.memo
         self.ctx = ctx
         self.eq_classes = None
         if saved_memo is not None:
@@ -717,14 +804,7 @@ class Engine:
 
         saved_ctx = self.ctx
         saved_eq = self.eq_classes
-        saved_memo = (
-            self.memo
-            if ctx.substitutions
-            or ctx.ground_equalities
-            or ctx.rewrite_equalities
-            or ctx.disequalities
-            else None
-        )
+        saved_memo = None if ctx.is_empty() else self.memo
         self.ctx = ctx
         self.eq_classes = None
         if saved_memo is not None:

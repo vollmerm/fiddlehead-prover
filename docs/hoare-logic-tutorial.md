@@ -272,7 +272,7 @@ The final theorem in the example is no longer a one-step Hoare proof. It shows
 how to reason inductively about a recursive IMP command:
 
 ```text
-exec(repeat_set(m, n), put(s, x=m)) = put(s, x=m)
+get(exec(repeat_set(m, n), put(s, x=m)), x) = some(m)
 ```
 
 The recursive command is defined so that:
@@ -282,37 +282,33 @@ repeat_set(m, 0) = skip
 repeat_set(m, S(n)) = seq(assign(x, aconst(m)), repeat_set(m, n))
 ```
 
-This theorem is interesting because the proof needs both unfolding and the
-induction hypothesis. In the base case, `repeat_set(m, 0)` becomes `skip`, so
-`exec(skip, ...)` simplifies immediately. In the step case, the recursive call
-is exposed only after rewriting the command definition and execution semantics.
+The theorem is stated through `get` rather than as an equation between states.
+States are free `put`-terms, so running the loop produces
+`put(put(s, x, m), x, m)`, which is not literally the same term as
+`put(s, x, m)`. Observing the state through `get` is what we actually care
+about.
 
-The proof script follows this shape:
+The proof needs unfolding and a *generalized* induction hypothesis. In the
+step case, the recursive call runs on the state `put(put(s, x, m), x, m)`, not
+on `s`. So the IH has to hold for every starting state. The induction does
+this automatically: `s` occurs only in the goal (no assumption constrains it),
+so it is generalized in the IH. `IH.0` is then a rewrite rule in which `s` is a
+pattern variable while `n_ih` stays fixed.
 
 ```python
 session = ProofSession(theorem_14_goal, engine)
 session.activate_scope("imp_def")
 session.induct(n)
-
-session.rewrite_first("def-repeat_set_zero")
-session.rewrite_first("exec_skip")
-session.simp()
+session.simp()                          # base case: repeat_set(m, 0) = skip
 
 session.rewrite_first("def-repeat_set.0")
-session.rewrite_first("exec_seq")
-session.rewrite_first("exec_assign")
-session.rewrite_first("IH.0")
-session.simp()
+session.simp()                          # step case, using IH.0 at s := put(s, x, m)
 ```
 
-What is happening here:
-
-1. `induct(n)` splits the goal into the base case and step case.
-2. The base case rewrites `repeat_set(m, 0)` to `skip`, then `exec_skip`
-   closes it.
-3. The step case unfolds `repeat_set(m, S(n))` into a sequence.
-4. `exec_seq` and `exec_assign` expose the recursive call under `exec`.
-5. `IH.0` rewrites that recursive call away, and `simp()` finishes the goal.
+Variables that *do* appear in an assumption are not generalized: the IH only
+talks about the same fixed values. Assumptions that mention the induction
+variable become conditions of the IH, which must be re-established for the
+recursive argument before the IH can fire.
 
 This is the kind of theorem that benefits from the stronger simplification and
 induction handling in the prover core.

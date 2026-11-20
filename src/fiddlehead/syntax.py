@@ -10,7 +10,7 @@ used by rewriting, clause simplification, and proof search.
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, ClassVar, Dict, Optional, Tuple
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 
 class Term:
@@ -222,6 +222,24 @@ def apply_subst(term: Term, subst: Subst) -> Term:
     raise TypeError(f"Unsupported term type: {type(term)!r}")
 
 
+_GROUND_CACHE: "WeakKeyDictionary[Fun, bool]" = WeakKeyDictionary()
+
+
+def _is_ground(term: Term) -> bool:
+    """Groundness test, cached per hash-consed ``Fun`` node."""
+
+    if isinstance(term, Var):
+        return False
+    assert isinstance(term, Fun)
+    if not term.args:
+        return True
+    cached = _GROUND_CACHE.get(term)
+    if cached is None:
+        cached = all(_is_ground(arg) for arg in term.args)
+        _GROUND_CACHE[term] = cached
+    return cached
+
+
 def match(
     pattern: Term, target: Term, subst: Optional[Subst] = None
 ) -> Optional[Subst]:
@@ -233,7 +251,11 @@ def match(
     if subst is None:
         subst = {}
 
-    if pattern is target:
+    # Identity shortcut is only valid for ground patterns: a pattern variable
+    # inside an identical subterm must still be bound (to itself), otherwise
+    # ``f(x, x)`` would match ``f(x, a)`` by leaving ``x`` unbound at the
+    # first occurrence and binding it to ``a`` at the second.
+    if pattern is target and _is_ground(pattern):
         return subst
 
     match pattern, target:

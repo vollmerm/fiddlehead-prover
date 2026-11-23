@@ -35,29 +35,28 @@ def main() -> None:
     mirror = lambda t: App("mirror", t)
     size = lambda t: App("size", t)
 
-    register_sort_signature(
-        engine,
+    tree_a = TypeConst("Tree", (TypeVar("A"),))
+    # Structural definitions: the kernel checks them, so proofs about
+    # mirror and size depend on no axioms.
+    env.register_recursive_definition(
         "mirror",
-        SortSignature(
-            (TypeConst("Tree", (TypeVar("A"),)),), TypeConst("Tree", (TypeVar("A"),))
+        (
+            (mirror(leaf), leaf),
+            (mirror(node(l, v, r)), node(mirror(r), v, mirror(l))),
         ),
+        signature=SortSignature((tree_a,), tree_a),
+        precedence=5,
     )
-    engine.config.precedence["mirror"] = 5
-
-    register_sort_signature(
-        engine,
+    env.register_recursive_definition(
         "size",
-        SortSignature((TypeConst("Tree", (TypeVar("A"),)),), TypeConst("Nat")),
+        (
+            (size(leaf), zero),
+            (size(node(l, v, r)), succ(add(size(l), size(r)))),
+        ),
+        signature=SortSignature((tree_a,), TypeConst("Nat")),
+        precedence=5,
     )
-    engine.config.precedence["size"] = 5
-
-    engine.reset_rules(
-        engine.rules
-        + [Rule(mirror(leaf), leaf)]
-        + [Rule(mirror(node(l, v, r)), node(mirror(r), v, mirror(l)))]
-        + [Rule(size(leaf), zero)]
-        + [Rule(size(node(l, v, r)), succ(add(size(l), size(r))))]
-    )
+    env.activate_scope("definitions")
 
     print("=== Binary Tree Mirror Properties ===\n")
 
@@ -76,6 +75,7 @@ def main() -> None:
         goal1, engine, var=t, scheme=tree_scheme, depth=12, induction_depth=1
     )
     print(f"  Proved: {ok1}")
+    assert ok1 and ok1.theorem.axioms == frozenset()
     print()
 
     print("Theorem 2: size(mirror(t)) = size(t)  (mirror preserves size)")
@@ -85,12 +85,14 @@ def main() -> None:
         goal2, engine, var=t, scheme=tree_scheme, depth=12, induction_depth=1
     )
     print(f"  Proved: {ok2}")
+    assert ok2 and ok2.theorem.axioms == frozenset()
     print()
 
     print("Theorem 3: mirror(node(leaf, v, leaf)) = node(leaf, v, leaf)  (single node)")
     goal3 = Clause((), eq(mirror(node(leaf, v, leaf)), node(leaf, v, leaf)), ())
     ok3 = prove(goal3, engine, depth=8)
     print(f"  Proved: {ok3}")
+    assert ok3 and ok3.theorem.axioms == frozenset()
     if ok3:
         print(f"  Simplified to: {goal3.goal} -> true")
     print()

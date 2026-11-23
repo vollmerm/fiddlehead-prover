@@ -35,11 +35,13 @@ def main() -> None:
     goal1 = Clause((), eq(get(empty, k), none), ())
     ok1 = prove(goal1, engine, depth=8)
     print(f"   Proved: {ok1}\n")
+    assert ok1 and ok1.theorem.axioms == frozenset()
 
     print("2. get(put(m, k, v), k) = some(v)")
     goal2 = Clause((), eq(get(put(m, k, v), k), some(v)), ())
     ok2 = prove(goal2, engine, depth=8)
     print(f"   Proved: {ok2}\n")
+    assert ok2 and ok2.theorem.axioms == frozenset()
 
     print(
         "3. get(put(put(m, k2, v2), k1, v1), k1) = some(v1)  [unrelated writes reordered]"
@@ -47,11 +49,13 @@ def main() -> None:
     goal3 = Clause((), eq(get(put(put(m, k2, v2), k1, v1), k1), some(v1)), ())
     ok3 = prove(goal3, engine, depth=8)
     print(f"   Proved: {ok3}\n")
+    assert ok3 and ok3.theorem.axioms == frozenset()
 
     print("4. get(put(put(m, k1, v1), k2, v2), k1) = some(v1)  [requires k2 != k1]")
     goal4 = Clause((), eq(get(put(put(m, k1, v1), k2, v2), k1), some(v1)), ((k2, k1),))
     ok4 = prove(goal4, engine, depth=8)
     print(f"   Proved with k2 != k1: {ok4}\n")
+    assert ok4 and ok4.theorem.axioms == frozenset()
 
     print(
         "5. Case splitting: get(put(m, k1, v1), k2) simplifies to if(eq(k1,k2), some(v1), get(m,k2))"

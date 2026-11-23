@@ -179,6 +179,9 @@ def main() -> None:
         ),
         precedence=5,
         scope="imp_def",
+        # AExp is declared by bare signatures (not a kernel datatype), so
+        # the equations cannot be checked as a definition: assert them.
+        axiomatic=True,
     )
     get_theorem_environment(engine).activate_scope("imp_def")
 
@@ -267,6 +270,8 @@ def main() -> None:
         det_goal, engine, var=c, scheme=com_scheme, depth=16, induction_depth=1
     )
     print(f"Proved: {ok1}\n")
+    if ok1:
+        print(f"Axioms used: {sorted(ok1.theorem.axioms) or 'none'}")
 
     print("=== Theorem 2: State Extension for Assign ===")
     print("forall x, e, s: get(exec(assign(x,e), s), x) = some(eval_a(e, s))")
@@ -275,6 +280,8 @@ def main() -> None:
     ext_goal = Clause((), eq(get(exec_cmd(assign(x, e), s), x), some(eval_a(e, s))), ())
     ok2 = prove(ext_goal, engine, depth=10)
     print(f"Proved: {ok2}")
+    if ok2:
+        print(f"Axioms used: {sorted(ok2.theorem.axioms) or 'none'}")
     if ok2:
         print(f"Simplified to: {ext_goal.goal} -> true")
     print()

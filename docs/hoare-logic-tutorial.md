@@ -123,6 +123,13 @@ Rule(
 )
 ```
 
+These rules are *asserted*, not defined. The kernel only accepts
+structurally recursive definitions, and this `while` unfolding is not one:
+it does not terminate in general. Each rule is therefore an axiom, and every
+theorem lists the rules it relied on in `result.theorem.axioms` (or
+`session.theorem.axioms`). A fuel-indexed semantics that the kernel can
+accept as a definition is planned.
+
 ---
 
 ## 6. Encoding Hoare logic in terms
@@ -301,7 +308,7 @@ session.activate_scope("imp_def")
 session.induct(n)
 session.simp()                          # base case: repeat_set(m, 0) = skip
 
-session.rewrite_first("def-repeat_set.0")
+session.rewrite_first("def-repeat_set.1")
 session.simp()                          # step case, using IH.0 at s := put(s, x, m)
 ```
 

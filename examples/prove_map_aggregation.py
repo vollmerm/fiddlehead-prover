@@ -60,6 +60,7 @@ def main() -> None:
     goal1 = Clause((), eq(sum_entries(put(empty, k, n)), n), ())
     ok1 = prove(goal1, engine, depth=8)
     print(f"  Proved: {ok1}")
+    assert ok1 and ok1.theorem.axioms == frozenset()
     if ok1:
         print(f"  Simplified to: {goal1.goal} -> true")
     print()
@@ -78,6 +79,7 @@ def main() -> None:
     )
     ok2 = prove(goal2, engine, depth=10)
     print(f"  Proved: {ok2}")
+    assert ok2 and ok2.theorem.axioms == frozenset()
     print()
 
     print(
@@ -91,6 +93,7 @@ def main() -> None:
         goal3, engine, var=m, scheme=map_scheme, depth=12, induction_depth=1
     )
     print(f"  Proved: {ok3}")
+    assert ok3 and ok3.theorem.axioms == frozenset()
     print()
 
     print(
@@ -104,6 +107,7 @@ def main() -> None:
     )
     ok4 = prove(goal4, engine, depth=12)
     print(f"  Proved: {ok4}")
+    assert ok4 and ok4.theorem.axioms == frozenset()
     print()
 
     if ok1 and ok2 and ok3 and ok4:

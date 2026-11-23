@@ -96,6 +96,7 @@ class LogicEnv:
         self.constructors: Dict[str, Datatype] = {}
         self.definitions: Dict[str, Definition] = {}
         self.axioms: Dict[str, Sequent] = {}
+        self.induction_axioms: Dict[str, Tuple[str, Tuple[Constructor, ...]]] = {}
         self.primitives: set[str] = set()
         _bootstrap(self)
 
@@ -262,6 +263,44 @@ class LogicEnv:
         _typecheck(self, sequent)
         self.axioms[name] = sequent
         return Theorem._make(self, sequent, frozenset({name}))
+
+    def axiom_induction(
+        self, name: str, sort: str, cases: Sequence[Tuple[str, Sequence[int]]]
+    ) -> None:
+        """Assert a structural induction principle for an abstract sort.
+
+        ``cases`` lists ``(symbol, recursive_positions)``: declared functions
+        returning ``sort`` that are asserted to generate it. Any induction on
+        ``sort`` then records ``name`` among its axioms.
+        """
+
+        if name in self.axioms:
+            raise KernelError(f"Axiom {name!r} already exists.")
+        if sort not in self.sorts or sort in self.datatypes:
+            raise KernelError(f"{sort!r} is not a declared abstract sort.")
+        if sort in self.induction_axioms:
+            raise KernelError(f"Sort {sort!r} already has an induction axiom.")
+        self_type = TypeConst(sort, ())
+        if self.sort_arities.get(sort, 0) != 0:
+            raise KernelError("Induction axioms are only supported for sorts of arity 0.")
+        ctors: list[Constructor] = []
+        for symbol, positions in cases:
+            signature = self.sort_signatures.get(symbol)
+            if signature is None:
+                raise KernelError(f"Unknown symbol {symbol!r}.")
+            if signature.result_sort != self_type:
+                raise KernelError(f"{symbol!r} does not return {sort}.")
+            positions = tuple(positions)
+            for index, arg in enumerate(signature.arg_sorts):
+                if (index in positions) != (arg == self_type):
+                    raise KernelError(
+                        f"{symbol!r}: recursive positions must be exactly the {sort} arguments."
+                    )
+            ctors.append(Constructor(symbol, tuple(signature.arg_sorts), positions))
+        if not any(not c.recursive_positions for c in ctors):
+            raise KernelError("An induction axiom needs a non-recursive case.")
+        self.axioms[name] = Sequent(frozenset(), Eqn(TRUE, TRUE))
+        self.induction_axioms[sort] = (name, tuple(ctors))
 
     def definition_theorems(self, symbol: str) -> Tuple["Theorem", ...]:
         """Re-issue the defining equations of ``symbol`` as theorems."""
@@ -842,6 +881,7 @@ class InductionPlan:
     datatype: str
     obligations: Tuple[Sequent, ...]
     constructor_terms: Tuple[Term, ...]
+    axioms: FrozenSet[str] = frozenset()
 
 
 def induction_obligations(
@@ -875,9 +915,17 @@ def induction_obligations(
         if other not in free:
             raise KernelError(f"induct: arbitrary variable {other.name} does not occur.")
     var_type = typing.resolve(typing.env[var])
-    if not isinstance(var_type, TypeConst) or var_type.name not in env.datatypes:
-        raise KernelError(f"induct: {var.name} has type {var_type}, not a datatype.")
-    dt = env.datatypes[var_type.name]
+    plan_axioms: FrozenSet[str] = frozenset()
+    if isinstance(var_type, TypeConst) and var_type.name in env.datatypes:
+        dt = env.datatypes[var_type.name]
+    elif isinstance(var_type, TypeConst) and var_type.name in env.induction_axioms:
+        axiom_name, axiom_ctors = env.induction_axioms[var_type.name]
+        dt = Datatype(var_type.name, (), axiom_ctors)
+        plan_axioms = frozenset({axiom_name})
+    else:
+        raise KernelError(
+            f"induct: {var.name} has type {var_type}, which has no induction principle."
+        )
 
     motive_vars = {var, *arbitrary}
     h_x = [h for h in target.hyps if h.free_vars() & motive_vars]
@@ -926,7 +974,7 @@ def induction_obligations(
         obligations.append(obligation)
         ctor_terms.append(ctor_term)
     return InductionPlan(
-        target, var, arbitrary, dt.name, tuple(obligations), tuple(ctor_terms)
+        target, var, arbitrary, dt.name, tuple(obligations), tuple(ctor_terms), plan_axioms
     )
 
 
@@ -956,7 +1004,7 @@ def induct(plan: InductionPlan, env: LogicEnv, cases: Sequence[Theorem]) -> Theo
                 f"induct: case {index} uses hypotheses not available: "
                 + ", ".join(str(h) for h in extra)
             )
-    return Theorem._make(env, plan.target, _axioms(*cases))
+    return Theorem._make(env, plan.target, _axioms(*cases) | fresh_plan.axioms)
 
 
 # ---------------------------------------------------------------------------

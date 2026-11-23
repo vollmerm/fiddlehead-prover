@@ -3,11 +3,18 @@
 Fiddlehead is a small first-order theorem prover written to be read as well as
 used. The public API comes through `fiddlehead.prover`; the implementation
 lives in focused modules under `src/fiddlehead/`: `syntax.py`, `rewrite.py`,
-`proof.py`, `theory.py`, `session.py`, `trace.py`, and `validation.py`.
+`proof.py`, `theory.py`, `session.py`, `trace.py`, `validation.py`,
+`certify.py`, and the trusted kernel in `logic/`.
 
 The design follows one idea: rewrite terms as far as possible, use contextual
 equalities when rewriting is not enough, and bring in induction only when the
 goal needs it.
+
+None of the machinery described here is trusted. Every successful proof ends
+in a theorem of the small LCF-style kernel ([kernel.md](kernel.md)), built
+step by step from the kernel's primitive rules. A bug in the search can make
+a proof fail, but not make a false statement provable. Section 10 explains
+how the search produces kernel theorems.
 
 This guide follows the prover in roughly the order the code runs.
 
@@ -179,12 +186,16 @@ the search stops there instead of spending more effort on it.
 
 ## 8. Induction
 
-Induction is explicit and driven by induction schemes:
+Induction is explicit. The engine's `InductionScheme`s are used to pick a
+variable; the cases themselves come from the kernel, which knows each
+datatype's constructors:
 
-- `InductionScheme` describes the base cases and constructors
-- `induction_branches(...)` generates the resulting obligations
+- `induction_step(...)` asks the kernel for the obligations
+  (`induction_obligations`) and turns them back into clauses
+  (`induction_branches(...)` returns just the clauses)
 - step cases carry induction hypotheses in `Clause.ihs` as conditional
-  rewrite rules (see below)
+  rewrite rules (see below); each one is backed by a hypothesis of the
+  kernel obligation
 
 For a clause `H |- G` and induction variable `x`, the induction motive is
 `P(x) = forall y. (H_x -> G)`:
@@ -193,11 +204,12 @@ For a clause `H |- G` and induction variable `x`, the induction motive is
   *conditions* of the IH, instantiated at the recursive argument, so the IH
   only fires once they are re-established.
 - Variables that occur in any assumption stay fixed (`Rule.rigid`).
-- Variables that occur only in the goal (`y`) are generalized. They are renamed
-  apart (`y_gen_0`) and act as pattern variables, so the IH can be used at a
-  different `y` than the conclusion's.
-- The fresh recursive argument (`x_ih_0`) is always rigid. The IH is about
-  that value only.
+- Variables that occur only in the goal (`y`) are generalized. In the IH they
+  are bound (`⋆0`, `⋆1`, ...) and act as pattern variables, so the IH can be
+  used at a different `y` than the conclusion's.
+- The constructor arguments (`x_S_0`, `xs_cons_1`, ...) are fresh and rigid.
+  The IH is about the recursive ones only.
+- IHs that mention `x` are dropped first (weakening is always sound).
 
 Within the waterfall, induction comes late rather than first.
 Passing `var=` (and optionally `scheme=`) to `prove(...)` fixes the induction
@@ -242,26 +254,40 @@ The trace records:
 When a theorem succeeds by induction, the trace shows where the induction
 happened and how each branch was closed.
 
-## 10. Certificates and replay
+## 10. Kernel theorems
 
-Proof search and proof checking are separated by a small certificate layer.
+A successful `prove(...)` returns a `ProofResult` whose `theorem` is a kernel
+`Theorem`: `H |- l = r` for an `eq(l, r)` goal (`H |- goal = true`
+otherwise), where `H` are the clause assumptions the proof actually used.
+`theorem.axioms` lists every axiom it depends on.
 
-- `prove_checked(...)` runs the same waterfall-backed search as ordinary
-  proving and returns a `ProofCertificate` tree
-- `check_certificate(...)` replays that certificate against the current rules,
-  context behavior, and induction schemes
+How the untrusted parts produce it (`certify.py`):
 
-Certificate nodes record:
+- **Lazy proofs.** Every normalization step builds a `Pf`, a lazy proof of
+  `before = after`. Kernel rules only run when a successful proof forces it,
+  so failed search branches cost no kernel work.
+- **Rules are theorems.** A `Rule` carries a `proof`: a kernel theorem
+  (definitions, proved lemmas, datatype facts) or a hypothesis of the goal
+  (assumptions, IHs). A rule given without one is justified on first use by
+  the engine's `KernelBridge`: derived from the definitions when that is easy
+  (all builtin Boolean rules are), otherwise asserted as an axiom named after
+  the rule.
+- **Congruence closure explains itself.** `EqClasses` keeps a proof forest:
+  each merge records the equation or congruence that caused it, and
+  `explain(a, b)` turns the path between two terms into a proof.
+- **AC normalization** is an `ac_eq` step, justified by associativity and
+  commutativity theorems. `nat_theory` proves them for `add`; otherwise they
+  are axioms (`<op>-assoc`, `<op>-comm`).
+- **Waterfall steps** each come with a way to rebuild the parent's theorem
+  from the children's: `trans`/`cut` for simplification, `bool_cases` for
+  splits, `cut` for forward chaining, `inst` for generalization and
+  destructor elimination, and the kernel's `induct` for induction.
 
-- the original clause
-- the simplified clause
-- the step kind (`solved`, `split`, `forward-chain`, `fertilize`,
-  `destructor-elim`, `generalize`, `induction`)
-- child certificates
-- induction metadata such as `var` and `scheme_name` when relevant
-
-Automation stays lightweight, and successful proofs can be checked
-independently of the search that found them.
+A clause `Clause(assumptions, goal, disequalities, ihs)` stands for the
+sequent `l = r, ..., eq(a, b) = false, ..., IH, ... |- goal = true`
+(`clause_sequent`). If a step's proof fails to replay in the kernel, which
+means a bug in untrusted code, that branch fails. Set
+`FIDDLEHEAD_STRICT_REPLAY=1` to raise instead; the test suite does.
 
 ## 11. Interactive proving: `ProofSession`
 
@@ -277,7 +303,9 @@ Python. It provides:
 - assumption helpers: `assumptions()` and `keep_assumptions(...)`, useful when
   you want explicit control over induction hypotheses
 
-Every command goes through checked step helpers, session state is explicit
+Each tactic replaces the current goal by subgoals and records how to build
+the goal's kernel theorem from theirs. When `qed()` returns `True`, the
+assembled theorem is available as `session.theorem`. Session state is explicit
 (`goals`, `engine`, theorem environment, and trace), and tactic behavior stays
 close to the prover's ordinary semantics.
 
@@ -286,13 +314,12 @@ can be rendered with `render_proof_trace(...)` just like automated runs.
 
 ## 12. One trace format across proving modes
 
-Proof explanations come from three paths:
+Proof explanations come from two paths:
 
 - direct proof search via `prove(...).trace`
-- certificate replay with `certificate_to_proof_trace(...)`
 - interactive history through `ProofSession.trace`
 
-All three produce the same `ProofTrace` and `ProofNode` model, so there is one
+Both produce the same `ProofTrace` and `ProofNode` model, so there is one
 explanation format rather than one per proving mode.
 
 ## 13. The theorem environment
@@ -300,16 +327,26 @@ explanation format rather than one per proving mode.
 `TheoremEnvironment` is engine-scoped state for named facts and definitions.
 It supports:
 
-- named lemmas backed by validated certificates
-- named non-recursive and recursive definitions (as checked scoped rewrite
-  sets)
+- named lemmas, each a kernel `Theorem` (`Lemma(name, theorem)`); a lemma
+  with hypotheses becomes a conditional rewrite rule
+- named non-recursive and recursive definitions, checked by the kernel's
+  definitional principle (constructor patterns, structural recursion). Pass
+  `axiomatic=True` to assert equations the kernel cannot check; they then
+  show up in `theorem.axioms`
 - rule classes, including rewrite rules and forward-chaining rules
 - scoped rule sets that can be activated and deactivated
 
-Theory rules install under `theory.<theory-name>.<rule-name>` when the rule
-carries a `name` (all builtin theories name their rules, e.g.
+A `Theory` declares `datatypes` (`DatatypeDecl`), `definitions`
+(`DefinitionDecl`), uninterpreted symbols (`sort_signatures`), asserted
+`rules` (each a tracked axiom), and `lemmas` (`LemmaDecl`, proved by the
+waterfall at install time). The builtin `nat`, `list`, `map`, and `tree`
+theories are definitional, so proofs about them need no axioms. `int_theory`
+is axiomatic, because integers as pairs `zint(a, b)` form a quotient, not a
+free datatype.
+
+Theory rules install under `theory.<theory-name>.<rule-name>` (for example
 `theory.core.list.append-nil`), falling back to the rule's index in the theory
-otherwise. These are the names tactics like `ProofSession.rewrite_first(...)`
+when a rule has no name. These are the names tactics like `ProofSession.rewrite_first(...)`
 accept.
 
 The entry points for recursive definitions are:

@@ -1,10 +1,18 @@
 from __future__ import annotations
 
-"""Interactive proof-session API built on checked proof primitives."""
+"""Interactive proof sessions (tactics) producing kernel theorems.
 
-from dataclasses import replace
-from typing import Dict, Optional, Tuple
+Each tactic replaces the current goal by subgoals and records how to build
+the goal's theorem from theirs. When every goal is closed, :meth:`qed`
+assembles the kernel :class:`~fiddlehead.logic.Theorem` (``theorem``).
+"""
 
+from dataclasses import dataclass, field, replace
+from typing import Callable, Dict, Optional, Sequence, Tuple
+
+from .certify import HypProof
+from .logic import kernel as K
+from .logic.formula import Eqn, Hyp
 from .rewrite import (
     Engine,
     InductionScheme,
@@ -14,17 +22,21 @@ from .rewrite import (
     term_vars,
 )
 from .proof import (
+    Back,
     Clause,
-    _check_exact_step,
-    _check_induction_step,
-    _check_rewrite_first_step,
-    _check_rewrite_many_step,
-    _check_rewrite_step,
+    Combine,
     _select_induction_scheme,
+    check_clause_theorem,
     clause_solved,
-    goal_equality,
+    exact_step,
+    induction_step,
+    rewrite_step,
     simplify_clause_with_stages,
+    simplify_clause_pf,
+    solved_theorem,
     split_clause,
+    split_combine,
+    statement_theorem,
 )
 from .rule_classes import RuleClass
 from .select_induction import choose_induction_var
@@ -35,6 +47,21 @@ from .theory import (
     get_theorem_environment,
 )
 from .trace import ProofNode, ProofTrace, _new_node
+from .validation import _validate_clause_sorts
+
+
+@dataclass
+class _Node:
+    """A goal in the session's proof tree."""
+
+    clause: Clause
+    children: list["_Node"] = field(default_factory=list)
+    combine: Optional[Combine] = None
+    theorem: Optional[K.Theorem] = None
+
+    @property
+    def is_open(self) -> bool:
+        return self.theorem is None and self.combine is None
 
 
 class ProofSession:
@@ -42,7 +69,13 @@ class ProofSession:
 
     def __init__(self, clause: Clause, engine: Engine):
         self.engine = engine
-        self.goals: list[Clause] = [clause]
+        _validate_clause_sorts(clause, engine, "clause")
+        engine.bridge.sync(
+            terms=[clause.goal, *(t for pair in clause.assumptions + clause.disequalities for t in pair)]
+        )
+        self._root = _Node(clause)
+        self._open: list[_Node] = [self._root]
+        self.theorem: Optional[K.Theorem] = None
         self.theory = get_theorem_environment(engine)
         self.trace = ProofTrace()
         self._trace_root = _new_node("session", clause, note="interactive")
@@ -152,21 +185,42 @@ class ProofSession:
         node.solved = solved
         self._trace_root.children.append(node)
 
+    @property
+    def goals(self) -> list[Clause]:
+        """The open goals; the first is the current one."""
+
+        return [node.clause for node in self._open]
+
     def current_goal(self) -> Optional[Clause]:
         """Return the active goal, or ``None`` when all goals are solved."""
 
-        if not self.goals:
+        if not self._open:
             return None
-        return self.goals[0]
+        return self._open[0].clause
 
-    def _replace_current(self, new_goals: list[Clause]) -> None:
-        self.goals = new_goals + self.goals[1:]
+    def _replace_current(self, new_goals: list[Clause], combine: Combine) -> None:
+        """Replace the current goal by ``new_goals``; ``combine`` builds its
+        theorem from theirs."""
+
+        node = self._open[0]
+        node.children = [_Node(goal) for goal in new_goals]
+        node.combine = combine
+        self._open = node.children + self._open[1:]
+        self._sync_ih_rules()
+
+    def _step(self, new_goal: Clause, back: Back) -> None:
+        self._replace_current([new_goal], lambda thms: back(thms[0]))
+
+    def _close_current(self, theorem: K.Theorem) -> None:
+        node = self._open[0]
+        node.theorem = check_clause_theorem(node.clause, theorem)
+        self._open = self._open[1:]
         self._sync_ih_rules()
 
     def _sync_ih_rules(self) -> None:
         """Extract and store IH rules from the current goal's assumptions."""
-        if self.goals:
-            self._ih_rules = self._extract_ih_rules(self.goals[0])
+        if self._open:
+            self._ih_rules = self._extract_ih_rules(self._open[0].clause)
         else:
             self._ih_rules = {}
 
@@ -191,7 +245,11 @@ class ProofSession:
                 continue
             rigid = term_vars(lhs) | term_vars(rhs)
             rules[f"H.{index}"] = Rule(
-                lhs, rhs, skip_decrease_check=True, rigid=rigid
+                lhs,
+                rhs,
+                skip_decrease_check=True,
+                rigid=rigid,
+                proof=HypProof(Hyp.plain(Eqn(lhs, rhs))),
             )
         return rules
 
@@ -231,18 +289,20 @@ class ProofSession:
             note=f"indices={indices}",
             children=[_new_node("goal", next_goal)],
         )
-        self.goals[0] = next_goal
+        # Fewer hypotheses: the subgoal's theorem proves the goal as is.
+        self._step(next_goal, lambda thm: thm)
 
     def simp(self) -> None:
         """Simplify the current goal and discharge it if it becomes solved."""
 
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
         original = self.goals[0]
         try:
             simplified, stage_data = simplify_clause_with_stages(
                 original, self.engine
             )
+            _, back = simplify_clause_pf(original, self.engine)
         except ValueError as exc:
             raise self._tactic_error("simp", exc) from exc
         stage_nodes = [
@@ -256,8 +316,7 @@ class ProofSession:
                 solved=True,
                 children=stage_nodes + [_new_node("goal", simplified)],
             )
-            self.goals = self.goals[1:]
-            self._sync_ih_rules()
+            self._close_current(back(solved_theorem(self.engine)))
             return
         self._record(
             "session-simp",
@@ -265,13 +324,12 @@ class ProofSession:
             solved=False,
             children=stage_nodes + [_new_node("goal", simplified)],
         )
-        self.goals[0] = simplified
-        self._sync_ih_rules()
+        self._step(simplified, back)
 
     def split(self) -> None:
         """Split the current goal into branch subgoals."""
 
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
         original = self.goals[0]
         try:
@@ -285,7 +343,9 @@ class ProofSession:
         self._record(
             "session-split", original, note=f"branches={len(branches)}", children=kids
         )
-        self._replace_current(branches)
+        if len(branches) == 1:
+            return
+        self._replace_current(branches, split_combine(original, self.engine))
 
     def induct(
         self,
@@ -295,14 +355,14 @@ class ProofSession:
     ) -> None:
         """Apply induction to the current goal for a chosen variable/scheme."""
 
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
         original = self.goals[0]
         try:
             chosen = _select_induction_scheme(
                 self.engine, var, scheme=scheme, scheme_name=scheme_name
             )
-            branches = _check_induction_step(original, var, chosen, self.engine)
+            branches, combine = self._induction(original, var)
         except ValueError as exc:
             raise self._tactic_error("induct", exc) from exc
         kids = [
@@ -315,7 +375,7 @@ class ProofSession:
             note=f"var={var.name}, scheme={chosen.name}",
             children=kids,
         )
-        self._replace_current(branches)
+        self._replace_current(branches, combine)
 
     def induct_many(
         self,
@@ -325,7 +385,7 @@ class ProofSession:
     ) -> None:
         """Apply induction sequentially over multiple variables."""
 
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
         if not vars:
             raise ValueError("induct_many requires at least one variable.")
@@ -335,7 +395,10 @@ class ProofSession:
             raise ValueError("scheme_names length must match vars length.")
 
         original = self.goals[0]
-        pending = [original]
+        # Each level of induction is a node; ``levels`` holds the nodes whose
+        # children are still to be expanded by the next variable.
+        root = _Node(original)
+        pending: list[_Node] = [root]
         plan: list[tuple[str, str]] = []
         try:
             for index, var in enumerate(vars):
@@ -346,22 +409,27 @@ class ProofSession:
                     scheme_name=scheme_names[index] if scheme_names is not None else None,
                 )
                 plan.append((var.name, chosen.name))
-                next_pending: list[Clause] = []
-                for clause in pending:
-                    next_pending.extend(
-                        _check_induction_step(clause, var, chosen, self.engine)
-                    )
+                next_pending: list[_Node] = []
+                for node in pending:
+                    branches, combine = self._induction(node.clause, var)
+                    node.children = [_Node(b) for b in branches]
+                    node.combine = combine
+                    next_pending.extend(node.children)
                 pending = next_pending
         except ValueError as exc:
             raise self._tactic_error("induct_many", exc) from exc
 
         kids = [
-            _new_node("induction-branch", branch, note=f"index={index}")
-            for index, branch in enumerate(pending)
+            _new_node("induction-branch", node.clause, note=f"index={index}")
+            for index, node in enumerate(pending)
         ]
         note = ", ".join(f"{name}:{scheme_name}" for name, scheme_name in plan)
         self._record("session-induct-many", original, note=note, children=kids)
-        self._replace_current(pending)
+        current = self._open[0]
+        current.children = root.children
+        current.combine = root.combine
+        self._open = pending + self._open[1:]
+        self._sync_ih_rules()
 
     def auto_induct(self) -> None:
         """Apply induction with automatic variable selection.
@@ -373,13 +441,13 @@ class ProofSession:
         Raises:
             ValueError: If no suitable induction variable can be found.
         """
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
         original = self.goals[0]
         try:
             auto_var = choose_induction_var(original, self.engine)
             scheme = _select_induction_scheme(self.engine, auto_var)
-            branches = _check_induction_step(original, auto_var, scheme, self.engine)
+            branches, combine = self._induction(original, auto_var)
         except ValueError as exc:
             raise self._tactic_error("auto_induct", exc) from exc
         kids = [
@@ -392,7 +460,16 @@ class ProofSession:
             note=f"auto-selected var={auto_var.name}, scheme={scheme.name}",
             children=kids,
         )
-        self._replace_current(branches)
+        self._replace_current(branches, combine)
+
+    def _induction(self, clause: Clause, var: Var) -> Tuple[list[Clause], Combine]:
+        result = induction_step(clause, var, self.engine)
+        if result is None:
+            raise ValueError(f"Induction on {var.name} does not apply to this goal.")
+        branches, combine, _ = result
+        for index, branch in enumerate(branches):
+            _validate_clause_sorts(branch, self.engine, f"induction branch[{index}]")
+        return branches, combine
 
     def rewrite_by_name(self, name: str) -> None:
         """Rewrite the current goal once using a named rule.
@@ -406,14 +483,14 @@ class ProofSession:
         Raises:
             ValueError: If no goals remain or the named rule is not found.
         """
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
 
         if name in self._ih_rules:
             rule = self._ih_rules[name]
             original = self.goals[0]
             try:
-                rewritten = _check_rewrite_step(original, rule, self.engine)
+                rewritten, back = rewrite_step(original, rule, self.engine, "root")
             except ValueError as exc:
                 raise self._tactic_error(f"rewrite_by_name({name})", exc) from exc
             self._record(
@@ -422,7 +499,7 @@ class ProofSession:
                 note=f"{name} (ih)",
                 children=[_new_node("goal", rewritten)],
             )
-            self.goals[0] = rewritten
+            self._step(rewritten, back)
             return
 
         entry = self.theory.get_named_rule_info(name)
@@ -435,9 +512,9 @@ class ProofSession:
 
         rule, source = entry
         original = self.goals[0]
-        user_rule = Rule(rule.lhs, rule.rhs, rule.conditions, skip_decrease_check=True)
+        user_rule = replace(rule, skip_decrease_check=True)
         try:
-            rewritten = _check_rewrite_step(original, user_rule, self.engine)
+            rewritten, back = rewrite_step(original, user_rule, self.engine, "root")
         except ValueError as exc:
             raise self._tactic_error(f"rewrite_by_name({name})", exc) from exc
         self._record(
@@ -446,7 +523,7 @@ class ProofSession:
             note=f"{name} ({source.name.lower()})",
             children=[_new_node("goal", rewritten)],
         )
-        self.goals[0] = rewritten
+        self._step(rewritten, back)
 
     def rewrite(self, rule: Rule) -> None:
         """Rewrite the current goal once using ``rule``.
@@ -456,7 +533,7 @@ class ProofSession:
             installed theories). Arbitrary user-provided rules are not allowed.
             Use rewrite_by_name() to apply named rules from the theory.
         """
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
         if not self.theory.is_theory_rule(rule):
             raise ValueError(
@@ -466,7 +543,7 @@ class ProofSession:
             )
         original = self.goals[0]
         try:
-            rewritten = _check_rewrite_step(original, rule, self.engine)
+            rewritten, back = rewrite_step(original, rule, self.engine, "root")
         except ValueError as exc:
             raise self._tactic_error("rewrite", exc) from exc
         self._record(
@@ -475,7 +552,7 @@ class ProofSession:
             note=f"{rule.lhs} -> {rule.rhs}",
             children=[_new_node("goal", rewritten)],
         )
-        self.goals[0] = rewritten
+        self._step(rewritten, back)
 
     def rewrite_first(self, name: str) -> None:
         """Rewrite the current goal, drilling into subterms, applying at most once.
@@ -491,14 +568,14 @@ class ProofSession:
         Raises:
             ValueError: If no goals remain or the rule doesn't match.
         """
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
 
         if name in self._ih_rules:
             rule = self._ih_rules[name]
             original = self.goals[0]
             try:
-                rewritten = _check_rewrite_first_step(original, rule, self.engine)
+                rewritten, back = rewrite_step(original, rule, self.engine, "first")
             except ValueError as exc:
                 raise self._tactic_error(f"rewrite_first({name})", exc) from exc
             self._record(
@@ -507,7 +584,7 @@ class ProofSession:
                 note=f"{name} (ih)",
                 children=[_new_node("goal", rewritten)],
             )
-            self.goals[0] = rewritten
+            self._step(rewritten, back)
             return
 
         entry = self.theory.get_named_rule_info(name)
@@ -520,9 +597,9 @@ class ProofSession:
 
         rule, source = entry
         original = self.goals[0]
-        user_rule = Rule(rule.lhs, rule.rhs, rule.conditions, skip_decrease_check=True)
+        user_rule = replace(rule, skip_decrease_check=True)
         try:
-            rewritten = _check_rewrite_first_step(original, user_rule, self.engine)
+            rewritten, back = rewrite_step(original, user_rule, self.engine, "first")
         except ValueError as exc:
             raise self._tactic_error(f"rewrite_first({name})", exc) from exc
         self._record(
@@ -531,7 +608,7 @@ class ProofSession:
             note=f"{name} ({source.name.lower()})",
             children=[_new_node("goal", rewritten)],
         )
-        self.goals[0] = rewritten
+        self._step(rewritten, back)
 
     def rewrite_many(self, name: str) -> None:
         """Rewrite the current goal, applying the rule everywhere in subtrees.
@@ -547,14 +624,14 @@ class ProofSession:
         Raises:
             ValueError: If no goals remain.
         """
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
 
         if name in self._ih_rules:
             rule = self._ih_rules[name]
             original = self.goals[0]
             try:
-                rewritten = _check_rewrite_many_step(original, rule, self.engine)
+                rewritten, back = rewrite_step(original, rule, self.engine, "all")
             except ValueError as exc:
                 raise self._tactic_error(f"rewrite_many({name})", exc) from exc
             self._record(
@@ -563,7 +640,7 @@ class ProofSession:
                 note=f"{name} (ih)",
                 children=[_new_node("goal", rewritten)],
             )
-            self.goals[0] = rewritten
+            self._step(rewritten, back)
             return
 
         entry = self.theory.get_named_rule_info(name)
@@ -576,9 +653,9 @@ class ProofSession:
 
         rule, source = entry
         original = self.goals[0]
-        user_rule = Rule(rule.lhs, rule.rhs, rule.conditions, skip_decrease_check=True)
+        user_rule = replace(rule, skip_decrease_check=True)
         try:
-            rewritten = _check_rewrite_many_step(original, user_rule, self.engine)
+            rewritten, back = rewrite_step(original, user_rule, self.engine, "all")
         except ValueError as exc:
             raise self._tactic_error(f"rewrite_many({name})", exc) from exc
         self._record(
@@ -587,7 +664,7 @@ class ProofSession:
             note=f"{name} ({source.name.lower()})",
             children=[_new_node("goal", rewritten)],
         )
-        self.goals[0] = rewritten
+        self._step(rewritten, back)
 
     def list_rules(
         self,
@@ -619,25 +696,25 @@ class ProofSession:
     def exact(self) -> None:
         """Discharge the current goal when it is directly solved."""
 
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
         original = self.goals[0]
         try:
-            solved = _check_exact_step(original, self.engine)
+            theorem = exact_step(original, self.engine)
         except ValueError as exc:
             raise self._tactic_error("exact", exc) from exc
         self._record(
-            "session-exact", original, solved=True, children=[_new_node("goal", solved)]
+            "session-exact",
+            original,
+            solved=True,
+            children=[_new_node("goal", replace(original, goal=true))],
         )
-        self.goals = self.goals[1:]
-        self._sync_ih_rules()
+        self._close_current(theorem)
 
-    def register_lemma(
-        self, lemma: Lemma, depth: int = 12, induction_depth: int = 2
-    ) -> None:
+    def register_lemma(self, lemma: Lemma) -> None:
         """Register a proved lemma in the session theorem environment."""
 
-        self.theory.register_lemma(lemma, depth=depth, induction_depth=induction_depth)
+        self.theory.register_lemma(lemma)
 
     def apply_lemma(self, name: str) -> None:
         """Add a proved lemma to the current goal as a schematic hypothesis.
@@ -647,18 +724,10 @@ class ProofSession:
         (not as a plain assumption, whose variables would be rigid).
         """
 
-        if not self.goals:
+        if not self._open:
             raise ValueError("No goals left.")
         original = self.goals[0]
-        lemma = self.theory.lemmas.get(name)
-        if lemma is None:
-            raise ValueError(f"Unknown lemma: {name}")
-        eq_goal = goal_equality(lemma.clause.goal)
-        if eq_goal is None:
-            raise ValueError(f"Lemma {name} does not have an equality goal.")
-        lemma_rule = Rule(
-            eq_goal[0], eq_goal[1], skip_decrease_check=True, name=f"lemma.{name}"
-        )
+        lemma_rule = self.theory.lemma_rule(name, orientation="none")
         next_goal = replace(original, ihs=original.ihs + (lemma_rule,))
         self._record(
             "session-apply-lemma",
@@ -666,7 +735,8 @@ class ProofSession:
             note=name,
             children=[_new_node("goal", next_goal)],
         )
-        self.goals[0] = next_goal
+        # Lemma rules are theorems, not hypotheses: nothing to discharge.
+        self._step(next_goal, lambda thm: thm)
 
     def register_definition(
         self,
@@ -730,12 +800,26 @@ class ProofSession:
         )
 
     def qed(self) -> bool:
-        """Return whether all goals are discharged."""
+        """Return whether all goals are discharged.
 
-        done = not self.goals
+        On success the kernel theorem is available as ``theorem``
+        (``H |- l = r`` for an ``eq(l, r)`` goal).
+        """
+
+        done = not self._open
         current = self.current_goal() or Clause((), true, ())
         self._record("session-qed", current, solved=done)
+        if done and self.theorem is None:
+            self.theorem = statement_theorem(self._build(self._root))
         return done
+
+    def _build(self, node: _Node) -> K.Theorem:
+        if node.theorem is not None:
+            return node.theorem
+        assert node.combine is not None
+        thm = node.combine([self._build(child) for child in node.children])
+        node.theorem = check_clause_theorem(node.clause, thm)
+        return node.theorem
 
     def describe(self) -> str:
         """Return a human-friendly summary of the session state."""

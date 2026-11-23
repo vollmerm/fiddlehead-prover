@@ -332,6 +332,9 @@ def main() -> None:
         ),
         precedence=5,
         scope="imp_def",
+        # AExp is declared by bare signatures (not a kernel datatype), so
+        # the equations cannot be checked as a definition: assert them.
+        axiomatic=True,
     )
 
     env = get_theorem_environment(engine)
@@ -521,13 +524,11 @@ def main() -> None:
 
     n_rep = V("n_rep", "Nat")
     m_rep = V("m_rep", "Nat")
-    env.register_definition(
-        "repeat_set_zero", repeat_set(m_rep, zero), skip, scope="imp_def"
-    )
     register_recursive_definition(
         engine,
         "repeat_set",
         (
+            (repeat_set(m_rep, zero), skip),
             (
                 repeat_set(m_rep, succ(n_rep)),
                 seq(
@@ -849,7 +850,7 @@ def main() -> None:
     session.activate_scope("imp_def")
     session.induct(n)
     session.simp()
-    session.rewrite_first("def-repeat_set.0")
+    session.rewrite_first("def-repeat_set.1")
     # simp unfolds exec/seq/assign and then rewrites with IH.0 instantiated at
     # s := put(s, x, m), closing the step case.
     session.simp()

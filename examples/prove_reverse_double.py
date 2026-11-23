@@ -92,13 +92,13 @@ def main() -> None:
     assert sess1.qed(), "Theorem 1 session proof failed"
     print("\n  ProofSession: qed() = True")
 
-    ok1 = prove_checked(
+    ok1 = prove(
         goal1, engine, depth=12, var=xs, scheme=list_scheme, induction_depth=1
     )
-    assert ok1 and ok1.certificate is not None, "prove_checked failed for append_right_id"
-    print(f"  prove_checked: {ok1}")
+    assert ok1 and ok1.theorem is not None, "prove failed for append_right_id"
+    print(f"  theorem: {ok1.theorem}  (axioms: {sorted(ok1.theorem.axioms) or 'none'})")
 
-    theory.register_lemma(Lemma("append_right_id", goal1, ok1.certificate), depth=12, induction_depth=1)
+    theory.register_lemma(Lemma("append_right_id", ok1.theorem))
     theory.register_lemma_rewrite("append_right_id", scope="lemma_rewrites", orientation="auto")
     theory.activate_scope("lemma_rewrites")   # activate once; later rewrites auto-sync
     print("  Registered: 'lemma-append_right_id'  =>  append(xs,nil) -> xs")
@@ -149,13 +149,13 @@ def main() -> None:
     assert sess2.qed(), "Theorem 2 session proof failed"
     print("\n  ProofSession: qed() = True")
 
-    ok2 = prove_checked(
+    ok2 = prove(
         goal2, engine, depth=12, var=xs, scheme=list_scheme, induction_depth=1
     )
-    assert ok2 and ok2.certificate is not None, "prove_checked failed for append_assoc"
-    print(f"  prove_checked: {ok2}")
+    assert ok2 and ok2.theorem is not None, "prove failed for append_assoc"
+    print(f"  theorem: {ok2.theorem}  (axioms: {sorted(ok2.theorem.axioms) or 'none'})")
 
-    theory.register_lemma(Lemma("append_assoc", goal2, ok2.certificate), depth=12, induction_depth=1)
+    theory.register_lemma(Lemma("append_assoc", ok2.theorem))
     theory.register_lemma_rewrite("append_assoc", scope="lemma_rewrites", orientation="auto")
     # scope already active — _add_rule_to_scope auto-syncs the engine
     print("  Registered: 'lemma-append_assoc'")
@@ -228,13 +228,13 @@ def main() -> None:
     assert sess3.qed(), "Theorem 3 session proof failed"
     print("\n  ProofSession: qed() = True")
 
-    ok3 = prove_checked(
+    ok3 = prove(
         goal3, engine, depth=14, var=xs, scheme=list_scheme, induction_depth=1
     )
-    assert ok3 and ok3.certificate is not None, "prove_checked failed for rev_append"
-    print(f"  prove_checked: {ok3}")
+    assert ok3 and ok3.theorem is not None, "prove failed for rev_append"
+    print(f"  theorem: {ok3.theorem}  (axioms: {sorted(ok3.theorem.axioms) or 'none'})")
 
-    theory.register_lemma(Lemma("rev_append", goal3, ok3.certificate), depth=14, induction_depth=1)
+    theory.register_lemma(Lemma("rev_append", ok3.theorem))
     theory.register_lemma_rewrite("rev_append", scope="lemma_rewrites", orientation="auto")
     print("  Registered: 'lemma-rev_append'")
     print("              rev(append(xs,ys)) -> append(rev(ys),rev(xs))")
@@ -289,13 +289,13 @@ def main() -> None:
     assert sess4.qed(), "Theorem 4 session proof failed"
     print("\n  ProofSession: qed() = True")
 
-    ok4 = prove_checked(
+    ok4 = prove(
         goal4, engine, depth=16, var=xs, scheme=list_scheme, induction_depth=1
     )
-    assert ok4 and ok4.certificate is not None, "prove_checked failed for rev_rev"
-    print(f"  prove_checked: {ok4}")
+    assert ok4 and ok4.theorem is not None, "prove failed for rev_rev"
+    print(f"  theorem: {ok4.theorem}  (axioms: {sorted(ok4.theorem.axioms) or 'none'})")
 
-    theory.register_lemma(Lemma("rev_rev", goal4, ok4.certificate), depth=16, induction_depth=1)
+    theory.register_lemma(Lemma("rev_rev", ok4.theorem))
     print("  Registered: 'rev_rev'")
 
     # =========================================================================

@@ -13,7 +13,7 @@ from fiddlehead.prover import (
     Trace,
     TypeVar,
     apply_subst,
-    certificate_to_proof_trace,
+
     clause_solved,
     default_engine_config,
     default_sort_signatures,
@@ -268,17 +268,17 @@ def test_induction_branches_and_proofs(env) -> None:  # type: ignore
     )
 
     clause4 = Clause((), eq(add(x, zero), x))
-    branches = induction_branches(clause4, x, nat_scheme)
+    branches = induction_branches(clause4, x, engine)
     assert len(branches) == 2
     assert str(branches[0].goal) == "eq(add(0, 0), 0)"
-    assert str(branches[1].goal) == "eq(add(S(x_ih_0), 0), S(x_ih_0))"
+    assert str(branches[1].goal) == "eq(add(S(x_S_0), 0), S(x_S_0))"
     assert branches[1].assumptions == ()
     assert len(branches[1].ihs) == 1
     ih = branches[1].ihs[0]
-    assert str(ih.lhs) == "add(x_ih_0, 0)"
-    assert str(ih.rhs) == "x_ih_0"
+    assert str(ih.lhs) == "add(x_S_0, 0)"
+    assert str(ih.rhs) == "x_S_0"
     assert ih.conditions == ()
-    assert V("x_ih_0", "Nat") in ih.rigid
+    assert V("x_S_0", "Nat") in ih.rigid
 
     assert prove(
         clause4, engine, var=x, scheme=nat_scheme, depth=8, induction_depth=1
@@ -287,7 +287,7 @@ def test_induction_branches_and_proofs(env) -> None:  # type: ignore
     assert not prove(bad, engine, depth=8)
     with pytest.raises(ValueError, match="sort"):
         prove(clause4, engine, var=xs, scheme=nat_scheme, depth=8, induction_depth=1)
-    assert not induction_branches(clause4, xs, nat_scheme)
+    assert not induction_branches(clause4, xs, engine)
 
     register_induction_scheme(engine, bool_scheme)
     assert get_induction_scheme(engine, "nat") is nat_scheme
@@ -301,17 +301,17 @@ def test_induction_branches_and_proofs(env) -> None:  # type: ignore
         prove(clause4, engine, var=x_nat, scheme_name="list", depth=8)
 
     list_goal = Clause((), eq(app(xs, nil), xs))
-    list_branches = induction_branches(list_goal, xs, list_scheme)
+    list_branches = induction_branches(list_goal, xs, engine)
     assert len(list_branches) == 2
     assert str(list_branches[0].goal) == "eq(append(nil, nil), nil)"
     assert (
         str(list_branches[1].goal)
-        == "eq(append(cons(xs_cons_arg_0, xs_ih_0), nil), cons(xs_cons_arg_0, xs_ih_0))"
+        == "eq(append(cons(xs_cons_0, xs_cons_1), nil), cons(xs_cons_0, xs_cons_1))"
     )
     assert len(list_branches[1].ihs) == 1
     ih2 = list_branches[1].ihs[0]
-    assert str(ih2.lhs) == "append(xs_ih_0, nil)"
-    assert str(ih2.rhs) == "xs_ih_0"
+    assert str(ih2.lhs) == "append(xs_cons_1, nil)"
+    assert str(ih2.rhs) == "xs_cons_1"
 
     assert prove(
         list_goal, engine, var=xs, scheme=list_scheme, depth=10, induction_depth=1
@@ -366,13 +366,11 @@ def test_inductive_repeat_skip_exec_proves() -> None:
 
     env_theory = get_theorem_environment(engine)
     n_rep = V("n_rep", "Nat")
-    env_theory.register_definition(
-        "repeat_skip_zero", repeat_skip(Const("0")), skip, scope="imp_def"
-    )
     register_recursive_definition(
         engine,
         "repeat_skip",
         (
+            (repeat_skip(Const("0")), skip),
             (
                 repeat_skip(App("S", n_rep)),
                 seq(skip, repeat_skip(n_rep)),
@@ -499,7 +497,7 @@ def test_variable_interning_and_redeclaration() -> None:
     assert V("u") is u_list
 
 
-def test_traces_certificates_and_sessions(env) -> None:  # type: ignore
+def test_traces_theorems_and_sessions(env) -> None:  # type: ignore
     add = env["add"]
     app = env["app"]
     x = env["x"]
@@ -526,24 +524,15 @@ def test_traces_certificates_and_sessions(env) -> None:  # type: ignore
     assert "scheme=list" in rendered
     assert "induction-branch" in rendered
 
-    clause4 = Clause((), eq(add(x, zero), x))
-    ok_cert = prove_checked(
-        clause4, engine, depth=8, var=x, scheme=nat_scheme, induction_depth=1
+    assert ok_trace.theorem is not None
+    assert str(ok_trace.theorem) == (
+        "|- append(append(xs, ys), zs) = append(xs, append(ys, zs))"
     )
-    assert ok_cert and ok_cert.certificate is not None
-    assert check_certificate(ok_cert.certificate, engine, depth=8, induction_depth=1)
 
-    bad_cert = ProofCertificate(
-        clause=ok_cert.certificate.clause,
-        simplified=Clause(
-            ok_cert.certificate.simplified.assumptions, false, ok_cert.certificate.simplified.disequalities
-        ),
-        step=ok_cert.certificate.step,
-        children=ok_cert.certificate.children,
-        var=ok_cert.certificate.var,
-        scheme_name=ok_cert.certificate.scheme_name,
-    )
-    assert not check_certificate(bad_cert, engine, depth=8, induction_depth=1)
+    clause4 = Clause((), eq(add(x, zero), x))
+    ok_thm = prove(clause4, engine, depth=8, var=x, scheme=nat_scheme, induction_depth=1)
+    assert ok_thm and ok_thm.theorem is not None
+    assert str(ok_thm.theorem) == "|- add(x, 0) = x"
 
     sess = ProofSession(clause4, engine)
     sess.induct(x, scheme=nat_scheme)
@@ -552,26 +541,20 @@ def test_traces_certificates_and_sessions(env) -> None:  # type: ignore
         if sess.goals:
             sess.exact()
     assert sess.qed()
+    assert sess.theorem is not None
+    assert sess.theorem.sequent == ok_thm.theorem.sequent
 
-    lemma = Lemma("add_right_id", clause4, ok_cert.certificate)
+    lemma = Lemma("add_right_id", ok_thm.theorem)
     sess2 = ProofSession(
         Clause((), eq(add(App("S", zero), zero), App("S", zero))), engine
     )
-    sess2.register_lemma(lemma, depth=8, induction_depth=1)
+    sess2.register_lemma(lemma)
     sess2.apply_lemma("add_right_id")
     sess2.simp()
     if sess2.goals:
         sess2.exact()
     assert sess2.qed()
-
-    ok_assoc_cert = prove_checked(
-        assoc_goal, engine, depth=12, var=xs, scheme=list_scheme, induction_depth=1
-    )
-    assert ok_assoc_cert and ok_assoc_cert.certificate is not None
-    cert_trace = certificate_to_proof_trace(ok_assoc_cert.certificate)
-    cert_rendered = render_proof_trace(cert_trace)
-    assert "checked-induction" in cert_rendered
-    assert "checked-simplify" in cert_rendered
+    assert str(sess2.theorem) == "|- add(S(0), 0) = S(0)"
 
     sess_trace_rendered = render_proof_trace(sess.trace)
     assert "session-induct" in sess_trace_rendered
@@ -620,7 +603,7 @@ def test_theorem_scopes_and_tactics(env) -> None:  # type: ignore
     assert auto_rule_session.current_goal().goal == zero
 
     scoped_clause = Clause((), eq(app(xs, nil), xs))
-    ok_scoped_cert = prove_checked(
+    ok_scoped = prove(
         scoped_clause,
         scoped_engine,
         depth=10,
@@ -628,9 +611,9 @@ def test_theorem_scopes_and_tactics(env) -> None:  # type: ignore
         scheme=scoped_list,
         induction_depth=1,
     )
-    assert ok_scoped_cert and ok_scoped_cert.certificate is not None
-    scoped_lemma = Lemma("append_right_id_scoped", scoped_clause, ok_scoped_cert.certificate)
-    scoped_theory.register_lemma(scoped_lemma, depth=10, induction_depth=1)
+    assert ok_scoped and ok_scoped.theorem is not None
+    scoped_lemma = Lemma("append_right_id_scoped", ok_scoped.theorem)
+    scoped_theory.register_lemma(scoped_lemma)
     scoped_theory.register_lemma_rewrite(
         "append_right_id_scoped", scope="list_scope", orientation="auto"
     )
@@ -722,10 +705,13 @@ def test_theorem_scopes_and_tactics(env) -> None:  # type: ignore
         )
 
     reflexive_clause = Clause((), eq(add(x, env["y"]), add(x, env["y"])))
-    ok_refl = prove_checked(reflexive_clause, env["engine"], depth=6)
-    assert ok_refl and ok_refl.certificate is not None
-    refl_lemma = Lemma("add_refl", reflexive_clause, ok_refl.certificate)
-    scoped_theory.register_lemma(refl_lemma, depth=6, induction_depth=1)
+    ok_other = prove(reflexive_clause, env["engine"], depth=6)
+    assert ok_other and ok_other.theorem is not None
+    with pytest.raises(ValueError, match="different engine"):
+        scoped_theory.register_lemma(Lemma("add_refl", ok_other.theorem))
+    ok_refl = prove(reflexive_clause, scoped_engine, depth=6)
+    assert ok_refl and ok_refl.theorem is not None
+    scoped_theory.register_lemma(Lemma("add_refl", ok_refl.theorem))
     with pytest.raises(ValueError):
         scoped_theory.register_lemma_rewrite(
             "add_refl", scope="list_scope", orientation="auto"
@@ -846,17 +832,19 @@ def test_typing_theories_and_installation(env) -> None:  # type: ignore
         name="toy.arith",
         version="1.0.0",
         depends_on=("core.peano>=1.0.0",),
-        sort_signatures={
-            "double": SortSignature((TypeConst("Nat"),), TypeConst("Nat"))
-        },
-        rules=(Rule(App("double", x), add(x, x)),),
-        definitions={"double": Rule(App("double", x), add(x, x))},
+        definitions=(
+            DefinitionDecl(
+                "double",
+                SortSignature((TypeConst("Nat"),), TypeConst("Nat")),
+                ((App("double", x), add(x, x), "double-def"),),
+            ),
+        ),
         schemes=(nat_scheme,),
         default_scopes=("toy_scope",),
     )
     assert toy_theory.name == "toy.arith"
-    assert toy_theory.rules[0].lhs == App("double", x)
-    assert toy_theory.definitions["double"].rhs == add(x, x)
+    assert toy_theory.definitions[0].equations[0][0] == App("double", x)
+    assert toy_theory.definitions[0].equations[0][1] == add(x, x)
     _ToyModule = types.ModuleType("_ToyModule")
     _ToyModule.THEORY = toy_theory  # type: ignore
     assert theory_from_module(_ToyModule) is toy_theory
@@ -1021,7 +1009,7 @@ def test_typing_theories_and_installation(env) -> None:  # type: ignore
     assert nat_core.precedence["mul"] == 4
     assert "add" in nat_core.assoc and "add" in nat_core.comm
     list_core = list_theory()
-    assert list_core.sort_arities["List"] == 1
+    assert [(dt.name, len(dt.params)) for dt in list_core.datatypes] == [("List", 1)]
     assert list_core.precedence["cons"] == 2
     assert list_core.precedence["append"] == 3
     assert list_core.precedence["length"] == 3
@@ -1045,14 +1033,15 @@ def test_map_theory() -> None:
     some = lambda x: App("some", x)
 
     map_core = map_theory()
-    assert map_core.sort_arities["Map"] == 2
-    assert map_core.sort_arities["Option"] == 1
-    assert map_core.sort_signatures["empty"].result_sort == TypeConst(
+    assert {dt.name: len(dt.params) for dt in map_core.datatypes} == {
+        "Map": 2,
+        "Option": 1,
+    }
+    map_sigs = map_core.all_signatures()
+    assert map_sigs["empty"].result_sort == TypeConst(
         "Map", (TypeVar("K"), TypeVar("V"))
     )
-    assert map_core.sort_signatures["get"].result_sort == TypeConst(
-        "Option", (TypeVar("V"),)
-    )
+    assert map_sigs["get"].result_sort == TypeConst("Option", (TypeVar("V"),))
     assert map_core.precedence["put"] == 2
     assert map_core.precedence["get"] == 2
 
@@ -1351,6 +1340,7 @@ def test_context_equality_classification() -> None:
     """Test that ground, substitution, and rewrite equalities are properly classified."""
     from fiddlehead.proof import _build_context
     from fiddlehead.rewrite import is_ground, _build_eq_classes, _schematic_rules
+    from fiddlehead.certify import KernelBridge
 
     reset_var_interner()
     x = V("x")
@@ -1372,7 +1362,7 @@ def test_context_equality_classification() -> None:
     assert ctx.ground_equalities == ((zero, succ_zero),)
     assert ctx.rewrite_equalities == ((succ_x, App("S", App("S", x))),)
 
-    ec = _build_eq_classes(ctx)
+    ec = _build_eq_classes(ctx, KernelBridge())
     assert ec.are_equal(zero, succ_zero)
     assert ec.are_equal(x, zero)
 
@@ -1482,10 +1472,9 @@ def test_proof_result_diagnostics() -> None:
     assert unprovable.reason is not None
     assert "depth exhausted" not in unprovable.reason
 
-    checked = prove_checked(goal, engine, var=x)
-    assert checked and checked.certificate is not None
-    assert check_certificate(checked.certificate, engine)
-    assert "checked-" in render_proof_trace(checked.trace)
+    assert result.theorem is not None
+    assert str(result.theorem) == "|- add(pr_x, 0) = pr_x"
+    assert result.theorem.axioms == frozenset()
 
 
 def test_make_engine_copies_inputs() -> None:

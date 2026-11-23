@@ -15,7 +15,7 @@ Boyer–Moore style rewriting core with:
 - negation and split
 - congruence closure
 - induction schemes
-- checked proof certificates
+- an LCF-style trusted kernel: every proof yields a kernel Theorem
 - interactive theorem environment/session
 - strict inference-first term typing
 - modular theory packages
@@ -25,8 +25,8 @@ Public API (small, stable surface — see ``__all__``):
 - term builders: fn, plus ready-made builders for the builtin and core-theory
   symbols (eq, neq, if_, not_, and_, or_, S, zero, add, mul, nil, cons,
   append, length)
-- proving entry points: normalize, prove (returns ProofResult)
-- checked proving entry points: prove_checked, check_certificate
+- proving entry points: normalize, prove (returns ProofResult; its
+  ``theorem`` is a kernel Theorem whose ``axioms`` lists what it relies on)
 - typing APIs: SortSignature, register_sort_signature, infer_type, infer_sort
 - induction registration: register_induction_scheme, get_induction_scheme, get_induction_scheme_for_sort
 - theory + theorem environment/session: Theory, nat_theory, list_theory, load_theory_module,
@@ -70,17 +70,15 @@ from .rewrite import (
     register_sort_signature,
     tree_induction_scheme,
 )
+from .logic import KernelError, LogicEnv, Theorem
 from .proof import (
     Clause,
-    ProofCertificate,
     ProofResult,
-    certificate_to_proof_trace,
-    check_certificate,
+    clause_sequent,
     clause_solved,
     fertilize_clause,
     induction_branches,
     prove,
-    prove_checked,
     simplify_clause,
 )
 from .generalize import destructor_elim_clause
@@ -124,7 +122,10 @@ from .trace import (
     render_waterfall_trace,
 )
 from .theory import (
+    DatatypeDecl,
+    DefinitionDecl,
     Lemma,
+    LemmaDecl,
     NamedRuleInfo,
     RuleSource,
     TheoremEnvironment,
@@ -178,10 +179,11 @@ __all__ = [
     # proving
     "normalize",
     "prove",
-    "prove_checked",
-    "check_certificate",
     "ProofResult",
-    "ProofCertificate",
+    "Theorem",
+    "LogicEnv",
+    "KernelError",
+    "clause_sequent",
     "simplify_clause",
     "induction_branches",
     # traces
@@ -202,6 +204,9 @@ __all__ = [
     # theories
     "Theory",
     "Lemma",
+    "LemmaDecl",
+    "DatatypeDecl",
+    "DefinitionDecl",
     "nat_theory",
     "int_theory",
     "list_theory",

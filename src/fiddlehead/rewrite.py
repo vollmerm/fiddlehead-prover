@@ -2,9 +2,10 @@ from __future__ import annotations
 
 """Rewriting engine and state for normalization/proof operations (untrusted).
 
-The kernel owns rewrite rules, context equalities, indexing, congruence
-reasoning, memoization, and induction-scheme registration. Higher-level proof
-modules build on this engine.
+The engine owns rewrite rules, context equalities, indexing, congruence
+reasoning, memoization, and induction-scheme registration. Every
+normalization also builds a lazy kernel proof (see :mod:`.certify`).
+Higher-level proof modules build on this engine.
 """
 
 from contextlib import contextmanager
@@ -34,6 +35,16 @@ from .syntax import (
     match,
     true,
 )
+from .certify import (
+    BridgeRuleProof,
+    HypProof,
+    KernelBridge,
+    Pf,
+    RuleProof,
+    sym as pf_sym,
+    trans as pf_trans,
+)
+from .logic.formula import Eqn, Hyp
 from .trace import ProofNode, ProofTrace, Trace, _new_node, render_proof_trace
 from .validation import (
     SortSignature,
@@ -45,6 +56,7 @@ from .validation import (
 )
 
 if TYPE_CHECKING:
+    from .logic.kernel import LogicEnv
     from .theory import TheoremEnvironment
 
 
@@ -67,6 +79,11 @@ class Rule:
             rules (clause assumptions, induction hypotheses) use this so that
             free variables of the clause, which denote fixed unknown values,
             are never instantiated.
+        proof: Why the rule holds (a kernel theorem or a goal hypothesis).
+            Rules without one get a theorem from the engine's
+            :class:`~fiddlehead.certify.KernelBridge` on first use: derived
+            when that is easy, otherwise a tracked axiom. Ignored by rule
+            equality and hashing.
     """
 
     lhs: Term
@@ -75,6 +92,21 @@ class Rule:
     skip_decrease_check: bool = False
     name: Optional[str] = field(default=None, compare=False)
     rigid: FrozenSet[Var] = frozenset()
+    proof: Optional[RuleProof] = field(default=None, compare=False, repr=False)
+
+    def flipped(self) -> "Rule":
+        """The same equation used right to left."""
+
+        proof = self.proof.flipped() if self.proof is not None else BridgeRuleProof(self, True)
+        return Rule(
+            self.rhs,
+            self.lhs,
+            self.conditions,
+            skip_decrease_check=True,
+            name=self.name,
+            rigid=self.rigid,
+            proof=proof,
+        )
 
 
 def term_vars(term: Term) -> FrozenSet[Var]:
@@ -283,13 +315,22 @@ def _rep_priority(term: Term) -> tuple[int, tuple[object, ...]]:
 
 
 class EqClasses:
-    """Union-find congruence closure over terms."""
+    """Union-find congruence closure over terms, with explanations.
 
-    def __init__(self) -> None:
+    Besides the union-find structure, a *proof forest* records why classes
+    were merged (Nieuwenhuis–Oliveras): each edge carries either a lazy proof
+    of the equation between its endpoints, or marks a congruence. ``explain``
+    turns the forest path between two terms into a proof.
+    """
+
+    def __init__(self, bridge: KernelBridge) -> None:
+        self.bridge = bridge
         self.parent: Dict[Term, Term] = {}
         self.rank: Dict[Term, int] = {}
         self.terms: set[Term] = set()
         self.rep: Dict[Term, Term] = {}
+        self.edge: Dict[Term, Tuple[Term, object]] = {}
+        self._dirty = False
 
     def _ensure(self, term: Term) -> None:
         if term not in self.parent:
@@ -297,6 +338,7 @@ class EqClasses:
             self.rank[term] = 0
             self.terms.add(term)
             self.rep[term] = term
+            self._dirty = True
 
     def _register(self, term: Term) -> None:
         self._ensure(term)
@@ -312,13 +354,23 @@ class EqClasses:
             self.parent[term] = self.find(parent)
         return self.parent[term]
 
-    def union(self, left: Term, right: Term) -> bool:
+    def union(self, left: Term, right: Term, reason: object) -> bool:
+        """Merge the classes of ``left`` and ``right``.
+
+        ``reason`` is a :class:`Pf` proving ``left = right`` (either way
+        round), or ``("cong", left, right)`` for a congruence.
+        """
+
         self._register(left)
         self._register(right)
         root_left = self.find(left)
         root_right = self.find(right)
         if root_left is root_right:
             return False
+
+        self._reroot(left)
+        self.edge[left] = (right, reason)
+        self._dirty = True
 
         swapped = False
         if self.rank[root_left] < self.rank[root_right]:
@@ -337,8 +389,24 @@ class EqClasses:
             self.rep[root_left] = self.rep[root_right]
         return True
 
+    def _reroot(self, node: Term) -> None:
+        path: list[Tuple[Term, Term, object]] = []
+        current = node
+        while current in self.edge:
+            nxt, reason = self.edge[current]
+            path.append((current, nxt, reason))
+            current = nxt
+        for current, _, _ in path:
+            del self.edge[current]
+        for current, nxt, reason in path:
+            self.edge[nxt] = (current, reason)
+
     def close_congruence(self) -> None:
         # Repeatedly merge terms with equal symbols and equivalent arguments.
+        # Without any merge, distinct (hash-consed) terms are never congruent.
+        if not self._dirty or not self.edge:
+            return
+        self._dirty = False
         changed = True
         while changed:
             changed = False
@@ -350,37 +418,81 @@ class EqClasses:
                         other = sig_to_term.get(signature)
                         if other is None:
                             sig_to_term[signature] = term
-                        elif self.union(term, other):
+                        elif self.union(term, other, ("cong", term, other)):
                             changed = True
 
-    def canonical(self, term: Term) -> Term:
+    # -- explanations -------------------------------------------------------
+
+    def _edge_proof(self, node: Term, other: Term, reason: object) -> Pf:
+        if isinstance(reason, Pf):
+            return reason if reason.lhs == node else pf_sym(reason)
+        assert isinstance(reason, tuple) and reason[0] == "cong"
+        _, first, second = reason
+        if first != node:
+            first, second = second, first
+        assert isinstance(first, Fun) and isinstance(second, Fun)
+        return self.bridge.cong(
+            first.symbol,
+            [self.explain(a, b) for a, b in zip(first.args, second.args)],
+        )
+
+    def explain(self, left: Term, right: Term) -> Pf:
+        """A proof of ``left = right`` for two terms in the same class."""
+
+        if left == right:
+            return self.bridge.refl(left)
+        left_path = [left]
+        while left_path[-1] in self.edge:
+            left_path.append(self.edge[left_path[-1]][0])
+        on_left = {t: i for i, t in enumerate(left_path)}
+        right_path = [right]
+        while right_path[-1] not in on_left:
+            if right_path[-1] not in self.edge:
+                raise ValueError(f"explain: {left} and {right} are not equal")
+            right_path.append(self.edge[right_path[-1]][0])
+        meet = right_path[-1]
+        proof = self.bridge.refl(left)
+        for node in left_path[: on_left[meet]]:
+            nxt, reason = self.edge[node]
+            proof = pf_trans(proof, self._edge_proof(node, nxt, reason))
+        back = self.bridge.refl(right)
+        for node in right_path[:-1]:
+            nxt, reason = self.edge[node]
+            back = pf_trans(back, self._edge_proof(node, nxt, reason))
+        return pf_trans(proof, pf_sym(back))
+
+    def canonical_pf(self, term: Term) -> Tuple[Term, Pf]:
         self._register(term)
         self.close_congruence()
         match term:
             case Var():
-                return self.rep[self.find(term)]
+                rep = self.rep[self.find(term)]
+                return rep, self.explain(term, rep)
             case Fun(symbol, args):
-                canonical_args = tuple(self.canonical(arg) for arg in args)
-                rebuilt = Fun(symbol, canonical_args)
+                pairs = [self.canonical_pf(arg) for arg in args]
+                rebuilt = Fun(symbol, tuple(t for t, _ in pairs))
+                proof = self.bridge.cong(symbol, [p for _, p in pairs])
                 self._register(rebuilt)
                 self.close_congruence()
-                return self.rep[self.find(rebuilt)]
+                rep = self.rep[self.find(rebuilt)]
+                return rep, pf_trans(proof, self.explain(rebuilt, rep))
         raise TypeError(f"Unsupported term type: {type(term)!r}")
+
+    def canonical(self, term: Term) -> Term:
+        return self.canonical_pf(term)[0]
 
     def are_equal(self, left: Term, right: Term) -> bool:
         return self.canonical(left) is self.canonical(right)
 
 
-def _build_eq_classes(ctx: Context, extra_terms: Tuple[Term, ...] = ()) -> EqClasses:
-    eq_classes = EqClasses()
-    for left, right in ctx.substitutions:
+def _build_eq_classes(
+    ctx: Context, bridge: KernelBridge, extra_terms: Tuple[Term, ...] = ()
+) -> EqClasses:
+    eq_classes = EqClasses(bridge)
+    for left, right in ctx.substitutions + ctx.ground_equalities:
         eq_classes._register(left)
         eq_classes._register(right)
-        eq_classes.union(left, right)
-    for left, right in ctx.ground_equalities:
-        eq_classes._register(left)
-        eq_classes._register(right)
-        eq_classes.union(left, right)
+        eq_classes.union(left, right, bridge.assume(left, right))
     for left, right in ctx.disequalities:
         eq_classes._register(left)
         eq_classes._register(right)
@@ -401,20 +513,14 @@ def _schematic_rules(ctx: Context, config: EngineConfig) -> Iterator[Rule]:
     for lhs, rhs in ctx.rewrite_equalities:
         rigid = term_vars(lhs) | term_vars(rhs)
         left, right = orient_equality(config, lhs, rhs)
-        yield Rule(left, right, skip_decrease_check=True, rigid=rigid)
+        proof = HypProof(Hyp.plain(Eqn(lhs, rhs)), flip=(left, right) != (lhs, rhs))
+        yield Rule(left, right, skip_decrease_check=True, rigid=rigid, proof=proof)
     for ih in ctx.ih_rules:
         left, right = orient_equality(config, ih.lhs, ih.rhs)
         if left is ih.lhs:
             yield ih
         else:
-            yield Rule(
-                left,
-                right,
-                ih.conditions,
-                skip_decrease_check=True,
-                name=ih.name,
-                rigid=ih.rigid,
-            )
+            yield ih.flipped()
 
 
 def orient_equality(config: EngineConfig, lhs: Term, rhs: Term) -> Tuple[Term, Term]:
@@ -454,6 +560,18 @@ def _ac_normalize(config: EngineConfig, term: Term) -> Term:
             return out
 
     return term
+
+
+def _ac_normalize_pf(
+    config: EngineConfig, bridge: KernelBridge, term: Term
+) -> Tuple[Term, Pf]:
+    normalized = _ac_normalize(config, term)
+    if normalized == term:
+        return term, bridge.refl(term)
+    assert isinstance(term, Fun)
+    return normalized, bridge.ac_step(
+        term.symbol, term, normalized, comm=term.symbol in config.comm
+    )
 
 
 def is_ground(term: Term) -> bool:
@@ -573,7 +691,11 @@ def var_matches_scheme(var: Var, scheme: InductionScheme) -> bool:
 
 @dataclass
 class Engine:
-    """Mutable proving engine with rules, caches, and typing/theory state."""
+    """Mutable proving engine with rules, caches, and typing/theory state.
+
+    Every normalization also produces a lazy kernel proof (see
+    :mod:`fiddlehead.certify`); the ``*_pf`` methods return it.
+    """
 
     rules: list[Rule]
     ctx: Context = Context()
@@ -588,18 +710,45 @@ class Engine:
     sort_arities: Dict[str, int] = field(default_factory=dict)
     installed_theories: Dict[str, str] = field(default_factory=dict)
     theory: TheoremEnvironment | None = None
+    bridge: KernelBridge = field(default_factory=KernelBridge)
+    validate_rules: bool = field(default=True, repr=False)
 
     def __post_init__(self) -> None:
         self.sort_signatures = dict(self.sort_signatures)
         self.sort_arities = dict(self.sort_arities)
         self.installed_theories = dict(self.installed_theories)
+        self.bridge.attach(self.sort_signatures, self.sort_arities)
         self.index = RuleIndex(self.rules)
-        self.memo: Dict[Term, Term] = {}
+        self.memo: Dict[Term, Tuple[Term, Pf]] = {}
         self.eq_classes: Optional[EqClasses] = None
         self._var_intern: Dict[Tuple[str, Optional[str]], Var] = {}
         self._backchain_depth = 0
-        for index, rule in enumerate(self.rules):
-            _validate_rule_sorts(rule, self, f"rule[{index}]")
+        if self.validate_rules:
+            for index, rule in enumerate(self.rules):
+                _validate_rule_sorts(rule, self, f"rule[{index}]")
+
+    @property
+    def logic(self) -> "LogicEnv":
+        """The kernel environment theorems from this engine live in."""
+
+        return self.bridge.logic
+
+    def derive(self, ctx: Context = Context()) -> Engine:
+        """A fresh engine with the same rules and kernel link, under ``ctx``."""
+
+        return make_engine(
+            rules=self.rules,
+            ctx=ctx,
+            trace=self.trace,
+            fuel=self.fuel,
+            config=self.config,
+            ground_cache=self.ground_cache,
+            schemes=self.schemes,
+            sort_signatures=self.sort_signatures,
+            sort_arities=self.sort_arities,
+            bridge=self.bridge,
+            validate_rules=False,
+        )
 
     @contextmanager
     def var_context(self) -> Iterator[None]:
@@ -623,141 +772,194 @@ class Engine:
         finally:
             _engine_interner.reset(token)
 
-    def _ensure_eq_classes(self, term: Optional[Term] = None) -> None:
+    def _ensure_eq_classes(self, term: Optional[Term] = None) -> EqClasses:
         if self.eq_classes is None:
             extra = (term,) if term is not None else ()
-            self.eq_classes = _build_eq_classes(self.ctx, extra)
+            self.eq_classes = _build_eq_classes(self.ctx, self.bridge, extra)
         elif term is not None:
             self.eq_classes._register(term)
             self.eq_classes.close_congruence()
+        return self.eq_classes
 
-    def holds(self, left: Term, right: Term) -> bool:
-        """Check equality under rewriting plus contextual assumptions."""
+    def holds(self, left: Term, right: Term) -> Optional[Pf]:
+        """Check equality under rewriting plus contextual assumptions.
 
-        left = self.normalize(left)
-        right = self.normalize(right)
-        self._ensure_eq_classes(left)
+        Returns a (lazy) proof of ``left = right``, or ``None``.
+        """
+
+        left_nf, left_pf = self.normalize_pf(left)
+        right_nf, right_pf = self.normalize_pf(right)
+        eq_classes = self._ensure_eq_classes(left_nf)
+        self._ensure_eq_classes(right_nf)
+        if self._disequal(left_nf, right_nf) is not None:
+            return None
+        if not eq_classes.are_equal(left_nf, right_nf):
+            return None
+        return pf_trans(
+            left_pf, pf_trans(self._explain(left_nf, right_nf), pf_sym(right_pf))
+        )
+
+    def _disequal(self, left: Term, right: Term) -> Optional[Pf]:
+        """A proof of ``eq(left, right) = false`` from a context disequality."""
+
+        eq_classes = self._ensure_eq_classes(left)
         self._ensure_eq_classes(right)
-        eq_classes = self.eq_classes
-        if eq_classes is None:
-            raise RuntimeError("Equation classes were not initialized.")
-        if self._disequal(left, right):
-            return False
-        return eq_classes.are_equal(left, right)
-
-    def _disequal(self, left: Term, right: Term) -> bool:
-        self._ensure_eq_classes(left)
-        self._ensure_eq_classes(right)
-        eq_classes = self.eq_classes
-        if eq_classes is None:
-            raise RuntimeError("Equation classes were not initialized.")
+        bridge = self.bridge
         for ctx_left, ctx_right in self.ctx.disequalities:
+            hyp = bridge.assume(App("eq", ctx_left, ctx_right), false)
             if eq_classes.are_equal(left, ctx_left) and eq_classes.are_equal(
                 right, ctx_right
             ):
-                return True
+                to_ctx = bridge.cong(
+                    "eq",
+                    [self._explain(left, ctx_left), self._explain(right, ctx_right)],
+                )
+                return pf_trans(to_ctx, hyp)
             if eq_classes.are_equal(left, ctx_right) and eq_classes.are_equal(
                 right, ctx_left
             ):
-                return True
-        return False
+                to_ctx = bridge.cong(
+                    "eq",
+                    [self._explain(left, ctx_right), self._explain(right, ctx_left)],
+                )
+                return pf_trans(
+                    to_ctx, pf_trans(bridge.eq_comm(ctx_right, ctx_left), hyp)
+                )
+        return None
+
+    def _explain(self, left: Term, right: Term) -> Pf:
+        """Proof of ``left = right`` for terms with the same canonical form."""
+
+        eq_classes = self._ensure_eq_classes()
+        left_c, left_pf = eq_classes.canonical_pf(left)
+        right_c, right_pf = eq_classes.canonical_pf(right)
+        return pf_trans(
+            left_pf, pf_trans(eq_classes.explain(left_c, right_c), pf_sym(right_pf))
+        )
 
     def conditions_hold(
         self, conditions: Tuple[Tuple[Term, Term], ...], subst: Dict[Var, Term]
-    ) -> bool:
+    ) -> Optional[list[Pf]]:
+        """Proofs of each instantiated condition, or ``None``."""
+
         # Relieving a condition can itself require conditional rewriting; bound
         # the nesting (ACL2's backchain limit) so conditional rules whose
         # hypotheses mention their own left-hand side cannot recurse forever.
         if self._backchain_depth >= BACKCHAIN_LIMIT:
-            return False
+            return None
         saved_memo = self.memo
         self._backchain_depth += 1
         try:
+            proofs: list[Pf] = []
             for left, right in conditions:
-                if not self.holds(apply_subst(left, subst), apply_subst(right, subst)):
-                    return False
-            return True
+                proof = self.holds(apply_subst(left, subst), apply_subst(right, subst))
+                if proof is None:
+                    return None
+                proofs.append(proof)
+            return proofs
         finally:
             self._backchain_depth -= 1
             self.memo = saved_memo
 
-    def rewrite_once(self, term: Term, rule: Rule) -> Optional[Term]:
+    def rewrite_once(self, term: Term, rule: Rule) -> Optional[Tuple[Term, Pf]]:
         """Apply one rule instance at the term root, if possible."""
 
         subst = match_rule(rule, term)
         if subst is None:
             return None
-        if rule.conditions and not self.conditions_hold(rule.conditions, subst):
+        if rule.proof is not None and not rule.proof.can_apply(subst):
             return None
+        condition_proofs: list[Pf] = []
+        if rule.conditions:
+            found = self.conditions_hold(rule.conditions, subst)
+            if found is None:
+                return None
+            condition_proofs = found
         new_term = apply_subst(rule.rhs, subst)
+        proof = self.bridge.rule_step(rule, subst, condition_proofs, term, new_term)
         if not rule.conditions and not rule.skip_decrease_check:
             symbol = getattr(term, "symbol", None)
             ac_symbols = self.config.assoc | self.config.comm
             if symbol in ac_symbols:
-                new_term = _ac_normalize(self.config, new_term)
+                new_term, ac_proof = _ac_normalize_pf(self.config, self.bridge, new_term)
+                proof = pf_trans(proof, ac_proof)
             if not _decreases(self.config, term, new_term):
                 return None
         if self.trace is not None:
             self.trace.add(term, new_term, rule)
-        return new_term
+        return new_term, proof
 
-    def rewrite_term(self, term: Term) -> Term:
+    def rewrite_term(self, term: Term) -> Tuple[Term, Pf]:
         """Rewrite one normalization step after recursively rewriting children."""
 
-        if term in self.memo:
-            return self.memo[term]
+        cached = self.memo.get(term)
+        if cached is not None:
+            return cached
+        original = term
+        bridge = self.bridge
 
-        self._ensure_eq_classes(term)
-        if self.eq_classes is None:
-            raise RuntimeError("Equation classes were not initialized.")
-        term = self.eq_classes.canonical(term)
+        eq_classes = self._ensure_eq_classes(term)
+        term, proof = eq_classes.canonical_pf(term)
 
         match term:
             case Fun(symbol, args):
-                rewritten_args = tuple(self.rewrite_term(arg) for arg in args)
-                term = Fun(symbol, rewritten_args)
+                rewritten = [self.rewrite_term(arg) for arg in args]
+                proof = pf_trans(proof, bridge.cong(symbol, [p for _, p in rewritten]))
+                term = Fun(symbol, tuple(t for t, _ in rewritten))
 
-        term = _ac_normalize(self.config, term)
-        term = self.eq_classes.canonical(term)
+        term, ac_proof = _ac_normalize_pf(self.config, bridge, term)
+        proof = pf_trans(proof, ac_proof)
+        term, canon_proof = eq_classes.canonical_pf(term)
+        proof = pf_trans(proof, canon_proof)
+
+        def done(result: Term, step: Pf) -> Tuple[Term, Pf]:
+            out = (result, pf_trans(proof, step))
+            self.memo[original] = out
+            return out
 
         match term:
             case Fun("eq", (left, right)):
-                if self.eq_classes.are_equal(left, right):
-                    self.memo[term] = true
-                    return true
-                if self._disequal(left, right):
-                    self.memo[term] = false
-                    return false
+                if eq_classes.are_equal(left, right):
+                    return done(true, bridge.eq_true(self._explain(left, right)))
+                diseq = self._disequal(left, right)
+                if diseq is not None:
+                    return done(false, diseq)
             case Fun("neq", (left, right)):
-                if self.eq_classes.are_equal(left, right):
-                    self.memo[term] = false
-                    return false
-                if self._disequal(left, right):
-                    self.memo[term] = true
-                    return true
+                to_not = bridge.definition("neq", 0, {Var("x"): left, Var("y"): right})
+                if eq_classes.are_equal(left, right):
+                    inner = bridge.cong("not", [bridge.eq_true(self._explain(left, right))])
+                    return done(
+                        false,
+                        pf_trans(to_not, pf_trans(inner, bridge.definition("not", 0, {}))),
+                    )
+                diseq = self._disequal(left, right)
+                if diseq is not None:
+                    inner = bridge.cong("not", [diseq])
+                    return done(
+                        true,
+                        pf_trans(to_not, pf_trans(inner, bridge.definition("not", 1, {}))),
+                    )
 
         for rule in self.index.get(term):
-            rewritten = self.rewrite_once(term, rule)
-            if rewritten is not None:
-                self.memo[term] = rewritten
-                return rewritten
+            step = self.rewrite_once(term, rule)
+            if step is not None:
+                return done(*step)
 
         for rule in _schematic_rules(self.ctx, self.config):
-            rewritten = self.rewrite_once(term, rule)
-            if rewritten is not None:
-                self.memo[term] = rewritten
-                return rewritten
+            step = self.rewrite_once(term, rule)
+            if step is not None:
+                return done(*step)
 
-        self.memo[term] = term
-        return term
+        return done(term, bridge.refl(term))
 
-    def normalize(self, term: Term) -> Term:
-        """Normalize a term to a rewrite fixed point within available fuel."""
+    def normalize_pf(self, term: Term) -> Tuple[Term, Pf]:
+        """Normalize ``term``; also return a lazy proof of ``term = result``."""
 
         original = term
         original_is_ground = is_ground(original)
         context_free = self.ctx.is_empty()
         self._ensure_eq_classes(term)
+        proof = self.bridge.refl(term)
 
         for _ in range(self.fuel):
             # rewrite_term performs a single rewrite layer, so memoized results are
@@ -766,20 +968,34 @@ class Engine:
             self.memo = {}
             if context_free and is_ground(term) and term in self.ground_cache:
                 cached = self.ground_cache[term]
-                if original_is_ground:
-                    self.ground_cache[original] = cached
-                return cached
+                cached_proof = self.bridge.ground_proofs.get(term)
+                # The cache may be shared with an engine using another
+                # kernel link; only reuse results this link can justify.
+                if cached_proof is not None and cached_proof.rhs == cached:
+                    proof = pf_trans(proof, cached_proof)
+                    if original_is_ground:
+                        self.ground_cache[original] = cached
+                        self.bridge.ground_proofs[original] = proof
+                    return cached, proof
 
-            rewritten = self.rewrite_term(term)
+            rewritten, step = self.rewrite_term(term)
             if rewritten == term:
                 break
+            proof = pf_trans(proof, step)
             term = rewritten
 
         if context_free and original_is_ground:
             self.ground_cache[original] = term
+            self.bridge.ground_proofs[original] = proof
         if context_free and is_ground(term):
             self.ground_cache[term] = term
-        return term
+            self.bridge.ground_proofs[term] = self.bridge.refl(term)
+        return term, proof
+
+    def normalize(self, term: Term) -> Term:
+        """Normalize a term to a rewrite fixed point within available fuel."""
+
+        return self.normalize_pf(term)[0]
 
     def normalize_under_context(self, term: Term, ctx: Context) -> Term:
         """Normalize a term under a temporary context, restoring the original after."""
@@ -799,7 +1015,7 @@ class Engine:
             if saved_memo is not None:
                 self.memo = saved_memo
 
-    def holds_under_context(self, left: Term, right: Term, ctx: Context) -> bool:
+    def holds_under_context(self, left: Term, right: Term, ctx: Context) -> Optional[Pf]:
         """Check equality under a temporary context, restoring the original after."""
 
         saved_ctx = self.ctx
@@ -877,6 +1093,7 @@ class Engine:
         self.memo = {}
         self.eq_classes = None
         self.ground_cache.clear()
+        self.bridge.ground_proofs.clear()
 
     def register_sort_signature(self, symbol: str, signature: SortSignature) -> None:
         self.sort_signatures[symbol] = signature
@@ -896,6 +1113,8 @@ def make_engine(
     sort_signatures: Optional[Dict[str, SortSignature]] = None,
     sort_arities: Optional[Dict[str, int]] = None,
     installed_theories: Optional[Dict[str, str]] = None,
+    bridge: Optional[KernelBridge] = None,
+    validate_rules: bool = True,
 ) -> Engine:
     """Construct an ``Engine``.
 
@@ -931,6 +1150,8 @@ def make_engine(
         installed_theories={}
         if installed_theories is None
         else dict(installed_theories),
+        bridge=KernelBridge() if bridge is None else bridge,
+        validate_rules=validate_rules,
     )
 
 

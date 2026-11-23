@@ -12,8 +12,6 @@ from fiddlehead.prover import (
     V,
     append,
     builtin_rules,
-    certificate_to_proof_trace,
-    check_certificate,
     eq,
     forward_chaining_rule_class,
     get_induction_scheme,
@@ -24,7 +22,6 @@ from fiddlehead.prover import (
     nat_theory,
     normalize,
     prove,
-    prove_checked,
     register_sort_signature,
     render_proof_trace,
     render_waterfall_trace,
@@ -91,7 +88,7 @@ def test_waterfall_uses_forward_chaining_rules() -> None:
     assert "simplify" in rendered
 
 
-def test_prove_checked_uses_waterfall_by_default() -> None:
+def test_forward_chaining_proof_yields_theorem() -> None:
     reset_var_interner()
     engine = make_engine(rules=builtin_rules())
     install_theory(engine, nat_theory(), activate_scopes=True)
@@ -111,18 +108,15 @@ def test_prove_checked_uses_waterfall_by_default() -> None:
     )
     theory.activate_scope("fc_scope")
 
-    ok = prove_checked(Clause((), eq(App("id_nat", zero), zero)), engine, depth=4)
-    assert ok and ok.certificate is not None
-    assert ok.certificate.step == "forward-chain"
-    assert check_certificate(ok.certificate, engine, depth=4)
-
-    rendered = render_proof_trace(certificate_to_proof_trace(ok.certificate))
-    assert "checked-forward-chain" in rendered
-    # prove_checked pre-populates the same trace on the result.
-    assert "checked-forward-chain" in render_proof_trace(ok.trace)
+    ok = prove(Clause((), eq(App("id_nat", zero), zero)), engine, depth=4)
+    assert ok and ok.theorem is not None
+    assert str(ok.theorem) == "|- id_nat(0) = 0"
+    # id_nat is uninterpreted, so the forward-chaining rule is an axiom.
+    assert ok.theorem.axioms == {"id-nat-fc"} or len(ok.theorem.axioms) == 1
+    assert "forward-chain" in render_proof_trace(ok.trace)
 
 
-def test_prove_checked_preserves_induction_support() -> None:
+def test_induction_proof_yields_axiom_free_theorem() -> None:
     reset_var_interner()
     engine = make_engine(rules=builtin_rules())
     install_theory(engine, nat_theory(), activate_scopes=True)
@@ -134,7 +128,7 @@ def test_prove_checked_preserves_induction_support() -> None:
     list_scheme = get_induction_scheme(engine, "list")
     assert list_scheme is not None
 
-    ok = prove_checked(
+    ok = prove(
         Clause((), eq(append(xs, nil), xs)),
         engine,
         depth=10,
@@ -142,6 +136,7 @@ def test_prove_checked_preserves_induction_support() -> None:
         scheme=list_scheme,
         induction_depth=1,
     )
-    assert ok and ok.certificate is not None
-    assert ok.certificate.step == "induction"
-    assert check_certificate(ok.certificate, engine, depth=10, induction_depth=1)
+    assert ok and ok.theorem is not None
+    assert str(ok.theorem) == "|- append(xs, nil) = xs"
+    assert ok.theorem.axioms == frozenset()
+    assert "waterfall-induction" in render_proof_trace(ok.trace)

@@ -66,6 +66,15 @@ represented by the term `zint(a, b)`, where `a` and `b` are natural numbers.
 The simplification rule `zint(S(a), S(b)) → zint(a, b)` keeps the
 representation canonical by canceling common successors.
 
+> **Axioms.** Because of that rule, `Int` is a *quotient* of pairs, not a free
+> datatype, so the kernel cannot accept the int rules as definitions. The int
+> theory is therefore axiomatic: each rule is an axiom named
+> `theory.core.int.<rule>`, induction over `z0`/`zsucc`/`zpred` is the axiom
+> `theory.core.int.induction`, and AC normalization of `zadd`/`zmul` uses the
+> axioms `zadd-assoc`, `zadd-comm`, `zmul-assoc`, `zmul-comm`. Every int
+> theorem lists the ones it uses in `result.theorem.axioms`. (Natural
+> numbers, lists, maps, and trees are definitional and need no axioms.)
+
 ---
 
 ## 3. Normalization by rewriting

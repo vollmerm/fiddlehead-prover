@@ -33,6 +33,9 @@ def main() -> None:
         induction_depth=1,
     )
     assert ok
+    # The kernel theorem; it depends on no axioms.
+    print(ok.theorem)
+    assert ok.theorem.axioms == frozenset()
     print(render_proof_trace(ok.trace))
 
 

@@ -247,25 +247,41 @@ variable/scheme sort mismatch, or a variable that does not occur in the
 clause. A falsy result therefore always means the search itself failed —
 check `result.reason` and `result.trace`.
 
-### `prove_checked(clause, engine, ...)`
+### `result.theorem`: the kernel theorem
 
-Runs the same waterfall-backed search but records a checked certificate,
-available as `result.certificate` on success.
+Every successful proof produces a theorem of the trusted kernel (see
+[kernel.md](kernel.md)). For an `eq(l, r)` goal it is `H |- l = r`, where
+`H` are the clause assumptions the proof used; `theorem.axioms` lists the
+axioms it depends on.
 
 ```python
-result = prove_checked(goal, engine, depth=8, var=x, scheme=nat_scheme)
-assert result and result.certificate is not None
-assert check_certificate(result.certificate, engine, depth=8, induction_depth=1)
+result = prove(goal, engine, var=x)
+assert result
+print(result.theorem)          # |- add(x, 0) = x
+assert result.theorem.axioms == frozenset()
 ```
 
-Certificate checking replays the same kind of proof steps that ordinary proof
-search uses, including forward chaining, fertilization, generalization,
-destructor elimination, branch splitting, and induction.
+Proofs over the builtin `nat`, `list`, `map`, and `tree` theories need no
+axioms. Rules you register without a proof, axiomatic definitions, and the
+`int` theory show up in `axioms` by name.
+
+### Lemmas
+
+A lemma is a named kernel theorem. Register it, then optionally turn it into
+a rewrite rule. If the theorem has hypotheses, the rule is conditional.
+
+```python
+env = get_theorem_environment(engine)
+env.register_lemma(Lemma("my-add-zero", result.theorem))
+env.register_lemma_rewrite("my-add-zero", scope="lemmas")
+env.activate_scope("lemmas")
+```
 
 ## Interactive proof sessions
 
 `ProofSession` is the REPL-oriented wrapper around the same proof machinery. It
-keeps track of the active goal and available induction hypotheses, and it now
+keeps track of the active goal and available induction hypotheses. When
+`qed()` returns `True`, `session.theorem` holds the kernel theorem. It also
 includes small formatting helpers for interactive use:
 
 ```python
@@ -370,7 +386,12 @@ register_recursive_definition(
 ```
 
 The equations are validated for sort correctness and required to be decreasing
-as rewrite rules under the engine's current ordering.
+as rewrite rules under the engine's current ordering. The kernel must also
+accept them as a definition: left-hand sides match on datatype constructors,
+and recursion is structural on one argument. For equations that are not
+(for example an interpreter for a non-terminating loop), pass
+`axiomatic=True`. The equations are then asserted, and every theorem using
+them lists them in `theorem.axioms`.
 
 If you are already working with the theorem environment directly, you can use
 `get_theorem_environment(engine).register_recursive_definition(...)`.

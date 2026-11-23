@@ -54,6 +54,7 @@ def main() -> None:
     )
     print("Theorem: forall n, twice(n) = add(n, n)")
     print(f"Proved by induction: {ok}\n")
+    assert ok and ok.theorem.axioms == frozenset()
     if ok:
         print(render_proof_trace(ok.trace))
     assert ok

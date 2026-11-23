@@ -410,3 +410,55 @@ def test_rewriter_cannot_prove_false_list_facts(env):
         (Eqn(app(xs, ys), app(ys, xs)), xs),
     ]:
         assert prove_by_induction(env, Sequent.of(eqn), var, defs) is None
+
+
+# ---------------------------------------------------------------------------
+# Axiomatic induction schemes (for abstract sorts)
+# ---------------------------------------------------------------------------
+
+INT = TypeConst("Int")
+
+
+def _int_env():
+    env = LogicEnv()
+    env.declare_sort("Int")
+    env.declare_function("z0", SortSignature((), INT))
+    env.declare_function("zs", SortSignature((INT,), INT))
+    env.declare_function("zp", SortSignature((INT,), INT))
+    env.declare_function("neg", SortSignature((INT,), INT))
+    return env
+
+
+def test_induction_axiom_is_recorded():
+    env = _int_env()
+    env.axiom_induction("int-ind", "Int", [("z0", ()), ("zs", (0,)), ("zp", (0,))])
+    i = Var("i", "Int")
+    neg = lambda t: Fun("neg", (t,))
+    target = Sequent.of(Eqn(neg(neg(i)), i))
+    plan = induction_obligations(env, target, i)
+    assert len(plan.obligations) == 3
+    assert plan.axioms == frozenset({"int-ind"})
+    ax = [env.axiom(f"ax{k}", ob) for k, ob in enumerate(plan.obligations)]
+    thm = induct(plan, env, ax)
+    assert thm.sequent == target
+    assert "int-ind" in thm.axioms
+
+
+def test_induction_axiom_rejections():
+    env = _int_env()
+    with pytest.raises(KernelError):  # recursive position must be the Int argument
+        env.axiom_induction("bad", "Int", [("z0", ()), ("zs", ())])
+    with pytest.raises(KernelError):  # needs a base case
+        env.axiom_induction("bad", "Int", [("zs", (0,))])
+    with pytest.raises(KernelError):  # unknown symbol
+        env.axiom_induction("bad", "Int", [("z0", ()), ("nope", (0,))])
+    with pytest.raises(KernelError):  # datatypes already have induction
+        env.declare_datatype("Nat", [("0", ()), ("S", (NAT,))])
+        env.axiom_induction("bad", "Nat", [("0", ())])
+    with pytest.raises(KernelError):  # must return the sort
+        env.declare_function("mk", SortSignature((), NAT))
+        env.axiom_induction("bad", "Int", [("z0", ()), ("mk", ())])
+    # Without the axiom there is no induction on Int at all.
+    i = Var("i", "Int")
+    with pytest.raises(KernelError):
+        induction_obligations(env, Sequent.of(Eqn(i, i)), i)

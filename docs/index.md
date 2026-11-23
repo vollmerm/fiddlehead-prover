@@ -11,6 +11,8 @@ Fiddlehead works with first-order terms and equality goals:
 - Prove simple clauses with a waterfall of simplification, forward chaining, branching, and induction
 - Infer and check sorts
 - Load small theories with scoped rewrites and induction schemes
+- Check every proof in a small trusted kernel: a successful proof is a kernel
+  theorem that lists the axioms it depends on
 
 ## Quick Start
 
@@ -23,7 +25,8 @@ engine = make_engine(rules=builtin_rules())
 install_theory(engine, nat_theory())
 
 goal = Clause((), eq(add(x, zero), x))
-prove(goal, engine, var=x)  # induction scheme inferred from x's sort
+result = prove(goal, engine, var=x)  # induction scheme inferred from x's sort
+print(result.theorem)                # |- add(x, 0) = x
 ```
 
 ## Installation

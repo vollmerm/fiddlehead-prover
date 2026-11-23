@@ -8,6 +8,8 @@ if str(SRC) not in sys.path:
 
 from fiddlehead import *
 
+INT_AC_AXIOMS = {"zadd-assoc", "zadd-comm", "zmul-assoc", "zmul-comm"}
+
 
 def run_proof(name: str, clause: Clause, engine: Engine, depth: int = 10, var=None, scheme=None) -> None:
     ok = prove(clause, engine, depth=depth, var=var, scheme=scheme)
@@ -15,6 +17,11 @@ def run_proof(name: str, clause: Clause, engine: Engine, depth: int = 10, var=No
     print("Goal:", clause.goal)
     print("Proved:", ok)
     assert ok, f"Expected proof to succeed: {name}"
+    # Int is axiomatic: proofs may only rely on the int theory's axioms.
+    print("Axioms:", sorted(ok.theorem.axioms) or "none")
+    assert all(
+        a.startswith("theory.core.int.") or a in INT_AC_AXIOMS for a in ok.theorem.axioms
+    )
     print(render_proof_trace(ok.trace))
 
 
@@ -97,10 +104,10 @@ def main() -> None:
     # left-hand side mentioning z1 would never match anything.
     one = App("zint", S(zero), zero)
     zadd_one = Clause((), eq(zadd(one, y), zsucc(y)))
-    lemma_result = prove_checked(zadd_one, engine, var=y, scheme=int_scheme)
-    assert lemma_result.certificate is not None, lemma_result.reason
+    lemma_result = prove(zadd_one, engine, var=y, scheme=int_scheme)
+    assert lemma_result.theorem is not None, lemma_result.reason
     env = get_theorem_environment(engine)
-    env.register_lemma(Lemma("zadd-one", zadd_one, lemma_result.certificate))
+    env.register_lemma(Lemma("zadd-one", lemma_result.theorem))
     env.register_lemma_rewrite("zadd-one", scope="int-helper-lemmas")
     env.activate_scope("int-helper-lemmas")
     print("\n=== Helper lemma ===")

@@ -15,6 +15,8 @@ Fiddlehead works with first-order terms and equality goals. It can:
 - prove simple clauses by simplification, branching, and induction
 - infer and check sorts
 - load small theories with scoped rewrites and induction schemes
+- check every proof in a small LCF-style kernel ([`docs/kernel.md`](docs/kernel.md)):
+  a successful proof is a kernel theorem that lists the axioms it depends on
 
 It is a better fit for small, explicit proof experiments than for large formal developments. The aim is to keep the prover compact enough that you can read through the implementation and understand how the pieces fit together.
 
@@ -46,7 +48,9 @@ term = add(S(S(zero)), S(zero))
 print(normalize(term, engine))  # S(S(S(0)))
 
 goal = Clause((), eq(add(x, zero), x))
-assert prove(goal, engine, var=x)  # induction scheme inferred from x's sort
+result = prove(goal, engine, var=x)  # induction scheme inferred from x's sort
+print(result.theorem)                # |- add(x, 0) = x
+assert result.theorem.axioms == frozenset()
 ```
 
 This one proves associativity of list append and prints the resulting proof trace.

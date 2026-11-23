@@ -8,12 +8,17 @@ checks, scoped activation, and rule synchronization.
 """
 
 import importlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from fnmatch import fnmatch
 from types import ModuleType
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
+from .syntax import TypeTerm
+
+from .certify import TheoremProof
+from .logic import kernel as K
+from .logic.formula import Eqn, Sequent
 from .rewrite import (
     Engine,
     EngineConfig,
@@ -27,6 +32,7 @@ from .rewrite import (
     int_induction_scheme,
     list_induction_scheme,
     make_engine,
+    map_induction_scheme,
     nat_induction_scheme,
     register_induction_scheme,
     register_sort_signature,
@@ -34,15 +40,8 @@ from .rewrite import (
 )
 from .proof import (
     Clause,
-    ProofCertificate,
-    _check_exact_step,
-    _check_induction_step,
-    _check_rewrite_step,
-    check_certificate,
-    clause_solved,
     goal_equality,
-    prove_checked,
-    simplify_clause_with_stages,
+    prove,
 )
 from .rule_classes import (
     RuleClass,
@@ -85,11 +84,14 @@ class RuleSource(Enum):
 
 @dataclass(frozen=True)
 class Lemma:
-    """A named proved clause plus its checked certificate."""
+    """A named kernel theorem."""
 
     name: str
-    clause: Clause
-    certificate: ProofCertificate
+    theorem: K.Theorem
+
+    @property
+    def statement(self) -> Eqn:
+        return self.theorem.concl
 
 
 @dataclass(frozen=True)
@@ -102,67 +104,162 @@ class NamedRuleInfo:
 
 
 @dataclass(frozen=True)
+class DatatypeDecl:
+    """A free datatype ``name(params) = C1(..) | C2(..) | ...``."""
+
+    name: str
+    constructors: Tuple[Tuple[str, Tuple[TypeTerm, ...]], ...]
+    params: Tuple[TypeVar, ...] = ()
+
+
+@dataclass(frozen=True)
+class DefinitionDecl:
+    """A function defined by pattern-matching equations ``(lhs, rhs, name)``.
+
+    It must pass the kernel's definitional principle (structural recursion
+    over constructor patterns), unless ``axiomatic`` is set, in which case
+    each equation becomes a tracked axiom.
+    """
+
+    symbol: str
+    signature: SortSignature
+    equations: Tuple[Tuple[Term, Term, str], ...]
+    axiomatic: bool = False
+
+
+@dataclass(frozen=True)
+class LemmaDecl:
+    """A lemma proved (by the waterfall) when the theory is installed.
+
+    ``rewrite`` registers it as a rewrite rule oriented by the term order.
+    """
+
+    name: str
+    clause: Clause
+    var: Optional[Var] = None
+    rewrite: bool = True
+    depth: int = 12
+
+
+@dataclass(frozen=True)
 class Theory:
-    """An installable package of symbols, rules, lemmas, and settings."""
+    """An installable package of declarations, rules, lemmas, and settings.
+
+    * ``datatypes`` and ``definitions`` are kernel declarations; their
+      equations become rewrite rules backed by theorems.
+    * ``sort_signatures`` declares uninterpreted function symbols.
+    * ``rules`` are asserted: each becomes a tracked axiom (named
+      ``theory.<name>.<rule-name>``) unless it can be derived from the
+      definitions.
+    * ``lemmas`` are proved at install time.
+    * ``assoc``/``comm`` enable AC normalization; it is justified by a proved
+      lemma of the right shape if there is one, otherwise by an axiom.
+    * ``induction_axioms`` assert induction principles for abstract sorts:
+      ``(axiom-name, sort, ((symbol, recursive_positions), ...))``.
+    """
 
     name: str
     version: str = "0.0.1"
     depends_on: Tuple[str, ...] = ()
     sort_arities: Dict[str, int] = field(default_factory=dict)
     sort_signatures: Dict[str, SortSignature] = field(default_factory=dict)
+    datatypes: Tuple[DatatypeDecl, ...] = ()
+    definitions: Tuple[DefinitionDecl, ...] = ()
     rules: Tuple[Rule, ...] = ()
-    definitions: Dict[str, Rule] = field(default_factory=dict)
-    lemmas: Tuple[Lemma, ...] = ()
+    lemmas: Tuple[LemmaDecl, ...] = ()
     schemes: Tuple[InductionScheme, ...] = ()
+    induction_axioms: Tuple[Tuple[str, str, Tuple[Tuple[str, Tuple[int, ...]], ...]], ...] = ()
     precedence: Dict[str, int] = field(default_factory=dict)
     assoc: Tuple[str, ...] = ()
     comm: Tuple[str, ...] = ()
     default_scopes: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "depends_on", tuple(self.depends_on))
-        object.__setattr__(self, "sort_arities", dict(self.sort_arities))
-        object.__setattr__(self, "sort_signatures", dict(self.sort_signatures))
-        object.__setattr__(self, "rules", tuple(self.rules))
-        object.__setattr__(self, "definitions", dict(self.definitions))
-        object.__setattr__(self, "lemmas", tuple(self.lemmas))
-        object.__setattr__(self, "schemes", tuple(self.schemes))
-        object.__setattr__(self, "precedence", dict(self.precedence))
-        object.__setattr__(self, "assoc", tuple(self.assoc))
-        object.__setattr__(self, "comm", tuple(self.comm))
-        object.__setattr__(self, "default_scopes", tuple(self.default_scopes))
+        for attr in (
+            "depends_on",
+            "datatypes",
+            "definitions",
+            "rules",
+            "lemmas",
+            "schemes",
+            "induction_axioms",
+            "assoc",
+            "comm",
+            "default_scopes",
+        ):
+            object.__setattr__(self, attr, tuple(getattr(self, attr)))
+        for attr in ("sort_arities", "sort_signatures", "precedence"):
+            object.__setattr__(self, attr, dict(getattr(self, attr)))
         named = [rule.name for rule in self.rules if rule.name]
+        named += [n for d in self.definitions for _, _, n in d.equations]
+        named += [lemma.name for lemma in self.lemmas]
         duplicates = sorted({n for n in named if named.count(n) > 1})
         if duplicates:
             raise ValueError(
                 f"Duplicate rule names in theory {self.name}: {', '.join(duplicates)}"
             )
 
+    def all_signatures(self) -> Dict[str, SortSignature]:
+        """Signatures of every symbol the theory introduces."""
+
+        out = dict(self.sort_signatures)
+        for dt in self.datatypes:
+            self_type = TypeConst(dt.name, dt.params)
+            for symbol, args in dt.constructors:
+                out[symbol] = SortSignature(tuple(args), self_type)
+        for definition in self.definitions:
+            out[definition.symbol] = definition.signature
+        return out
+
+
+_NAT = TypeConst("Nat")
+_BOOL = TypeConst("Bool")
+
 
 def nat_theory(name: str = "core.nat", version: str = "1.0.0") -> Theory:
-    """Return a standard arithmetic theory over natural numbers."""
+    """Natural-number arithmetic: ``add`` and ``mul`` by structural recursion.
 
-    x = V("nat_x")
-    y = V("nat_y")
+    ``Nat`` itself (``0``, ``S``) is built into every engine. Installing
+    proves the right-identity/successor lemmas and associativity and
+    commutativity of ``add`` (which justify AC normalization).
+    """
+
+    x = V("nat_x", "Nat")
+    y = V("nat_y", "Nat")
+    z = V("nat_z", "Nat")
+    nat2 = SortSignature((_NAT, _NAT), _NAT)
 
     return Theory(
         name=name,
         version=version,
-        sort_signatures={
-            "add": SortSignature(
-                (TypeConst("Nat"), TypeConst("Nat")), TypeConst("Nat")
+        definitions=(
+            DefinitionDecl(
+                "add",
+                nat2,
+                (
+                    (add(zero, y), y, "add-zero-left"),
+                    (add(S(x), y), S(add(x, y)), "add-succ-left"),
+                ),
             ),
-            "mul": SortSignature(
-                (TypeConst("Nat"), TypeConst("Nat")), TypeConst("Nat")
+            DefinitionDecl(
+                "mul",
+                nat2,
+                (
+                    (mul(zero, y), zero, "mul-zero"),
+                    (mul(S(x), y), add(y, mul(x, y)), "mul-succ"),
+                ),
             ),
-        },
-        rules=(
-            Rule(add(zero, y), y, name="add-zero-left"),
-            Rule(add(S(x), y), S(add(x, y)), name="add-succ-left"),
-            Rule(add(x, zero), x, name="add-zero-right"),
-            Rule(add(x, S(y)), S(add(x, y)), name="add-succ-right"),
-            Rule(mul(zero, y), zero, name="mul-zero"),
-            Rule(mul(S(x), y), add(y, mul(x, y)), name="mul-succ"),
+        ),
+        lemmas=(
+            LemmaDecl("add-zero-right", Clause((), eq(add(x, zero), x)), x),
+            LemmaDecl("add-succ-right", Clause((), eq(add(x, S(y)), S(add(x, y)))), x),
+            LemmaDecl(
+                "add-assoc",
+                Clause((), eq(add(add(x, y), z), add(x, add(y, z)))),
+                x,
+                rewrite=False,
+            ),
+            LemmaDecl("add-comm", Clause((), eq(add(x, y), add(y, x))), x, rewrite=False),
         ),
         schemes=(nat_induction_scheme(zero),),
         precedence={"mul": 4, "add": 3},
@@ -177,7 +274,12 @@ def int_theory(name: str = "core.int", version: str = "1.0.0") -> Theory:
     Operations: z0, z1, zint, zadd, zmul, zneg, zsucc, zpred, zsub,
     znonneg, zleq, zlt.
 
-    Includes the ``int`` induction scheme (zsucc / zpred constructors).
+    Integers are the quotient ``zint(a, b) = a - b``, which is not a free
+    datatype, so this theory is **axiomatic**: ``Int`` is an abstract sort,
+    every rule is an axiom ``theory.core.int.<rule>``, induction over
+    ``z0``/``zsucc``/``zpred`` is the axiom ``theory.core.int.induction``,
+    and AC normalization of ``zadd``/``zmul`` uses assoc/comm axioms.
+    Theorems about integers list these in ``theorem.axioms``.
     """
 
     x = V("int_x", "Int")
@@ -401,6 +503,14 @@ def int_theory(name: str = "core.int", version: str = "1.0.0") -> Theory:
             ),
         ),
         schemes=(int_induction_scheme(z0),),
+        induction_axioms=(
+            (
+                f"theory.{name}.induction",
+                "Int",
+                (("z0", ()), ("zsucc", (0,)), ("zpred", (0,))),
+            ),
+        ),
+        sort_arities={"Int": 0},
         precedence={
             "zneg": 5,
             "zmul": 4,
@@ -419,9 +529,10 @@ def int_theory(name: str = "core.int", version: str = "1.0.0") -> Theory:
 
 
 def list_theory(name: str = "core.list", version: str = "1.0.0") -> Theory:
-    """Return a standard list-processing theory."""
+    """Polymorphic lists with ``append`` and ``length``."""
 
     a = TypeVar("A")
+    lst = TypeConst("List", (a,))
     head = V("list_xh")
     tail = V("list_xt", "List")
     xs = V("list_xs", "List")
@@ -429,27 +540,24 @@ def list_theory(name: str = "core.list", version: str = "1.0.0") -> Theory:
     return Theory(
         name=name,
         version=version,
-        sort_arities={"List": 1},
-        sort_signatures={
-            "nil": SortSignature((), TypeConst("List", (a,))),
-            "cons": SortSignature(
-                (a, TypeConst("List", (a,))), TypeConst("List", (a,))
+        datatypes=(DatatypeDecl("List", (("nil", ()), ("cons", (a, lst))), (a,)),),
+        definitions=(
+            DefinitionDecl(
+                "append",
+                SortSignature((lst, lst), lst),
+                (
+                    (append(nil, xs), xs, "append-nil"),
+                    (append(cons(head, tail), xs), cons(head, append(tail, xs)), "append-cons"),
+                ),
             ),
-            "append": SortSignature(
-                (TypeConst("List", (a,)), TypeConst("List", (a,))),
-                TypeConst("List", (a,)),
+            DefinitionDecl(
+                "length",
+                SortSignature((lst,), _NAT),
+                (
+                    (length(nil), zero, "length-nil"),
+                    (length(cons(head, tail)), S(length(tail)), "length-cons"),
+                ),
             ),
-            "length": SortSignature((TypeConst("List", (a,)),), TypeConst("Nat")),
-        },
-        rules=(
-            Rule(append(nil, xs), xs, name="append-nil"),
-            Rule(
-                append(cons(head, tail), xs),
-                cons(head, append(tail, xs)),
-                name="append-cons",
-            ),
-            Rule(length(nil), zero, name="length-nil"),
-            Rule(length(cons(head, tail)), S(length(tail)), name="length-cons"),
         ),
         schemes=(list_induction_scheme(),),
         precedence={"append": 3, "length": 3, "cons": 2},
@@ -457,10 +565,12 @@ def list_theory(name: str = "core.list", version: str = "1.0.0") -> Theory:
 
 
 def map_theory(name: str = "core.map", version: str = "1.0.0") -> Theory:
-    """Return a finite-map theory with get/put operations and optional values."""
+    """Finite maps built by ``put`` with ``get`` returning an ``Option``."""
 
     k = TypeVar("K")
     v = TypeVar("V")
+    map_t = TypeConst("Map", (k, v))
+    option = TypeConst("Option", (v,))
     m = V("map_m", "Map")
     j = V("map_j")
     key = V("map_k")
@@ -475,27 +585,27 @@ def map_theory(name: str = "core.map", version: str = "1.0.0") -> Theory:
     return Theory(
         name=name,
         version=version,
-        sort_arities={"Map": 2, "Option": 1},
-        sort_signatures={
-            "empty": SortSignature((), TypeConst("Map", (k, v))),
-            "put": SortSignature(
-                (TypeConst("Map", (k, v)), k, v),
-                TypeConst("Map", (k, v)),
+        datatypes=(
+            DatatypeDecl("Option", (("none", ()), ("some", (v,))), (v,)),
+            DatatypeDecl("Map", (("empty", ()), ("put", (map_t, k, v))), (k, v)),
+        ),
+        definitions=(
+            DefinitionDecl(
+                "get",
+                SortSignature((map_t, k), option),
+                (
+                    (get(empty, key), none, "get-empty"),
+                    (
+                        get(put(m, j, val), key),
+                        if_(eq(j, key), some(val), get(m, key)),
+                        "get-put-miss",
+                    ),
+                ),
             ),
-            "get": SortSignature(
-                (TypeConst("Map", (k, v)), k),
-                TypeConst("Option", (v,)),
-            ),
-            "none": SortSignature((), TypeConst("Option", (v,))),
-            "some": SortSignature((v,), TypeConst("Option", (v,))),
-        },
-        rules=(
-            Rule(get(empty, key), none, name="get-empty"),
-            Rule(get(put(m, key, val), key), some(val), name="get-put-hit"),
-            Rule(
-                get(put(m, j, val), key),
-                if_(eq(j, key), some(val), get(m, key)),
-                name="get-put-miss",
+        ),
+        lemmas=(
+            LemmaDecl(
+                "get-put-hit", Clause((), eq(get(put(m, key, val), key), some(val)))
             ),
         ),
         precedence={"put": 2, "get": 2},
@@ -503,26 +613,18 @@ def map_theory(name: str = "core.map", version: str = "1.0.0") -> Theory:
 
 
 def tree_theory(name: str = "core.tree", version: str = "1.0.0") -> Theory:
-    """Return a binary-tree theory with leaf/node constructors."""
+    """Binary trees with ``leaf``/``node`` constructors."""
 
     a = TypeVar("A")
-    left = V("tree_l", "Tree")
-    val = V("tree_v")
-    right = V("tree_r", "Tree")
+    tree = TypeConst("Tree", (a,))
 
     return Theory(
         name=name,
         version=version,
         depends_on=("core.nat",),
-        sort_arities={"Tree": 1},
-        sort_signatures={
-            "leaf": SortSignature((), TypeConst("Tree", (a,))),
-            "node": SortSignature(
-                (TypeConst("Tree", (a,)), a, TypeConst("Tree", (a,))),
-                TypeConst("Tree", (a,)),
-            ),
-        },
-        rules=(),
+        datatypes=(
+            DatatypeDecl("Tree", (("leaf", ()), ("node", (tree, a, tree))), (a,)),
+        ),
         schemes=(tree_induction_scheme(),),
         precedence={"leaf": 1, "node": 1},
     )
@@ -558,8 +660,10 @@ def register_recursive_definition(
     scope: str = "definitions",
     signature: Optional[SortSignature] = None,
     precedence: Optional[int] = None,
+    axiomatic: bool = False,
 ) -> Tuple[Rule, ...]:
-    """Register recursive definition equations as scoped rewrite rules."""
+    """Define ``name`` by recursive equations (see
+    :meth:`TheoremEnvironment.register_recursive_definition`)."""
 
     return get_theorem_environment(engine).register_recursive_definition(
         name,
@@ -567,6 +671,7 @@ def register_recursive_definition(
         scope=scope,
         signature=signature,
         precedence=precedence,
+        axiomatic=axiomatic,
     )
 
 
@@ -663,17 +768,13 @@ def _check_theory_install_conflicts(
             )
 
     for lemma in theory.lemmas:
-        existing_lemma = env.lemmas.get(lemma.name)
-        if existing_lemma is not None and existing_lemma != lemma:
-            raise ValueError(
-                f"Theory {theory.name} conflicts on lemma name: {lemma.name}."
-            )
+        if lemma.name in env.lemmas:
+            raise ValueError(f"Theory {theory.name} conflicts on lemma name: {lemma.name}.")
 
-    for definition_name, definition in theory.definitions.items():
-        existing_definition = env.definitions.get(definition_name)
-        if existing_definition is not None and existing_definition != definition:
+    for definition in theory.definitions:
+        if definition.symbol in env.definitions or definition.symbol in env.recursive_definitions:
             raise ValueError(
-                f"Theory {theory.name} conflicts on definition name: {definition_name}."
+                f"Theory {theory.name} conflicts on definition name: {definition.symbol}."
             )
 
     for scope in theory.default_scopes:
@@ -687,31 +788,11 @@ def _check_theory_install_conflicts(
             )
 
 
-def _clone_theorem_environment(
-    engine: Engine,
-    source: Optional["TheoremEnvironment"],
-) -> Optional["TheoremEnvironment"]:
-    if source is None:
-        return None
-    cloned = TheoremEnvironment(engine, list(source.base_rules))
-    cloned.lemmas = dict(source.lemmas)
-    cloned.definitions = dict(source.definitions)
-    cloned.recursive_definitions = dict(source.recursive_definitions)
-    cloned.lemma_rewrites = dict(source.lemma_rewrites)
-    cloned.named_rules = dict(source.named_rules)
-    cloned.lemma_rule_classes = dict(source.lemma_rule_classes)
-    cloned.scoped_rule_sets = {
-        scope: list(rules) for scope, rules in source.scoped_rule_sets.items()
-    }
-    cloned.active_scopes = set(source.active_scopes)
-    return cloned
+def _preflight_engine(engine: Engine) -> Engine:
+    """A throwaway copy of ``engine`` (own kernel link) for install checks."""
 
-
-def _clone_engine_for_theory_preflight(engine: Engine) -> Engine:
-    # make_engine copies every input except ground_cache, which we isolate.
-    cloned = make_engine(
+    return make_engine(
         rules=engine.rules,
-        ctx=engine.ctx,
         fuel=engine.fuel,
         config=engine.config,
         ground_cache={},
@@ -720,8 +801,27 @@ def _clone_engine_for_theory_preflight(engine: Engine) -> Engine:
         sort_arities=engine.sort_arities,
         installed_theories=engine.installed_theories,
     )
-    cloned.theory = _clone_theorem_environment(cloned, engine.theory)
-    return cloned
+
+
+def _install_engine_side(engine: Engine, theory: Theory) -> None:
+    """Signatures, precedence, schemes, and sort checks (no kernel work)."""
+
+    engine.sort_arities.update(theory.sort_arities)
+    for dt in theory.datatypes:
+        engine.sort_arities.setdefault(dt.name, len(dt.params))
+    signatures = theory.all_signatures()
+    for symbol in sorted(signatures):
+        register_sort_signature(engine, symbol, signatures[symbol])
+    engine.config.precedence.update(theory.precedence)
+    for scheme in sorted(theory.schemes, key=lambda item: item.name):
+        register_induction_scheme(engine, scheme)
+    for definition in theory.definitions:
+        for lhs, rhs, eq_name in definition.equations:
+            _validate_rule_sorts(Rule(lhs, rhs), engine, f"definition {eq_name}")
+    for index, rule in enumerate(theory.rules):
+        _validate_rule_sorts(rule, engine, f"theory rule {rule.name or index}")
+    for lemma in theory.lemmas:
+        _validate_clause_sorts(lemma.clause, engine, f"lemma {lemma.name}")
 
 
 def _install_theory_impl(
@@ -730,6 +830,9 @@ def _install_theory_impl(
     env = get_theorem_environment(engine)
     install_scope = f"theory:{theory.name}"
     _check_theory_install_conflicts(engine, env, theory, install_scope)
+    # Check everything that does not need the kernel on a copy first, so
+    # most mistakes leave the engine untouched.
+    _install_engine_side(_preflight_engine(engine), theory)
 
     seen: set[str] = set()
     activated_list: list[str] = []
@@ -740,30 +843,81 @@ def _install_theory_impl(
             activated_list.append(scope)
     activated = tuple(activated_list)
 
-    engine.sort_arities.update(theory.sort_arities)
+    logic = engine.logic
+    bridge = engine.bridge
+    for dt in theory.datatypes:
+        logic.declare_datatype(dt.name, dt.constructors, dt.params)
+    defined = {d.symbol for d in theory.definitions}
+    _install_engine_side(engine, theory)
+    bridge.sync(
+        symbols=[s for s in theory.all_signatures() if s not in defined],
+    )
+    for sort_name, symbol_cases in [(a[1], a) for a in theory.induction_axioms]:
+        axiom_name, _, cases = symbol_cases
+        logic.axiom_induction(axiom_name, sort_name, cases)
 
-    for symbol in sorted(theory.sort_signatures):
-        register_sort_signature(engine, symbol, theory.sort_signatures[symbol])
-
-    engine.config.precedence.update(theory.precedence)
-    engine.config.assoc.update(theory.assoc)
-    engine.config.comm.update(theory.comm)
-
-    for scheme in sorted(theory.schemes, key=lambda item: item.name):
-        register_induction_scheme(engine, scheme)
-
-    for name in sorted(theory.definitions):
-        definition = theory.definitions[name]
-        env.register_definition(
-            name, definition.lhs, definition.rhs, scope=install_scope
+    for definition in theory.definitions:
+        env.define(
+            definition.symbol,
+            definition.signature,
+            definition.equations,
+            scope=install_scope,
+            axiomatic=definition.axiomatic,
+            rule_prefix=f"theory.{theory.name}.",
+            source=RuleSource.THEORY,
         )
 
     for index, rule in enumerate(theory.rules):
         rule_name = f"theory.{theory.name}.{rule.name or index}"
+        if rule.proof is None:
+            bridge.sync(terms=[rule.lhs, rule.rhs, *(t for c in rule.conditions for t in c)])
+            sequent = Sequent.of(
+                Eqn(rule.lhs, rule.rhs), [Eqn(l, r) for l, r in rule.conditions]
+            )
+            rule = replace(rule, proof=TheoremProof(bridge.axiom(rule_name, sequent)))
         env.register_rule(rule, scope=install_scope, label=rule_name, name=rule_name)
 
-    for lemma in sorted(theory.lemmas, key=lambda item: item.name):
-        env.register_lemma(lemma)
+    # Lemmas are proved with the theory's rules active, but before AC
+    # normalization is switched on (which they may justify).
+    was_active = install_scope in env.active_scopes
+    env.activate_scope(install_scope)
+    for lemma in theory.lemmas:
+        result = prove(lemma.clause, engine, depth=lemma.depth, var=lemma.var)
+        if not result or result.theorem is None:
+            raise ValueError(
+                f"Theory {theory.name}: could not prove lemma {lemma.name} "
+                f"({result.reason})."
+            )
+        env.register_lemma(Lemma(lemma.name, result.theorem))
+        if lemma.rewrite:
+            env.register_lemma_rewrite(
+                lemma.name,
+                scope=install_scope,
+                rule_name=f"theory.{theory.name}.{lemma.name}",
+            )
+    if not was_active and not activate_scopes:
+        env.deactivate_scope(install_scope)
+
+    for op in theory.assoc:
+        for proved in env.lemmas.values():
+            try:
+                if K._check_assoc(proved.theorem) == op:
+                    bridge.set_assoc(proved.theorem)
+                    break
+            except ValueError:
+                continue
+    for op in theory.comm:
+        for proved in env.lemmas.values():
+            try:
+                K._check_comm(proved.theorem, op)
+            except ValueError:
+                continue
+            bridge.set_comm(proved.theorem)
+            break
+    engine.config.assoc.update(theory.assoc)
+    engine.config.comm.update(theory.comm)
+    engine.ground_cache.clear()
+
     if activate_scopes:
         for scope in activated:
             env.activate_scope(scope)
@@ -774,11 +928,14 @@ def _install_theory_impl(
 def install_theory(
     engine: Engine, theory: Theory, activate_scopes: bool = True
 ) -> Tuple[str, ...]:
-    """Install a theory with conflict preflight, then mutate the real engine.
+    """Install a theory: declare it in the kernel and register its rules.
 
     Reinstalling the same theory version is a no-op (the requested scopes are
     re-activated), so scripts and notebook cells can be re-run safely.
     Installing a different version of an already-installed theory raises.
+    Signature and sort problems are detected before the engine is changed;
+    a kernel rejection (e.g. a non-structural definition) or a lemma that
+    fails to prove can leave the theory partially installed.
     """
 
     if engine.installed_theories.get(theory.name) == theory.version:
@@ -791,8 +948,6 @@ def install_theory(
                     env.activate_scope(scope)
         return deduped
 
-    preflight = _clone_engine_for_theory_preflight(engine)
-    _install_theory_impl(preflight, theory, activate_scopes=activate_scopes)
     return _install_theory_impl(engine, theory, activate_scopes=activate_scopes)
 
 
@@ -805,29 +960,6 @@ def _contains_symbol(term: Term, symbol: str) -> bool:
                 return True
             return any(_contains_symbol(arg, symbol) for arg in term.args)
     raise TypeError(f"Unsupported term type: {type(term)!r}")
-
-
-def _orient_equality_as_rewrite(
-    config: EngineConfig,
-    lhs: Term,
-    rhs: Term,
-    orientation: str,
-) -> Rule:
-    if orientation == "auto":
-        if _decreases(config, lhs, rhs):
-            return Rule(lhs, rhs)
-        if _decreases(config, rhs, lhs):
-            return Rule(rhs, lhs)
-        raise ValueError("Lemma cannot be oriented into a decreasing rewrite rule.")
-    if orientation == "lhs_to_rhs":
-        if not _decreases(config, lhs, rhs):
-            raise ValueError("Requested orientation lhs_to_rhs is not decreasing.")
-        return Rule(lhs, rhs)
-    if orientation == "rhs_to_lhs":
-        if not _decreases(config, rhs, lhs):
-            raise ValueError("Requested orientation rhs_to_lhs is not decreasing.")
-        return Rule(rhs, lhs)
-    raise ValueError(f"Unknown orientation: {orientation}")
 
 
 class TheoremEnvironment:
@@ -844,6 +976,10 @@ class TheoremEnvironment:
         self.named_rules: Dict[str, NamedRuleInfo] = {}
         self.scoped_rule_sets: Dict[str, list[str]] = {}
         self.active_scopes: set[str] = set()
+
+    @property
+    def logic(self) -> K.LogicEnv:
+        return self.engine.logic
 
     def _sanitize_rule_name(self, text: str) -> str:
         pieces: list[str] = []
@@ -981,37 +1117,78 @@ class TheoremEnvironment:
             ).items()
         }
 
+    # -- lemmas ---------------------------------------------------------------
+
     def register_lemma(
         self,
         lemma: Lemma,
-        depth: int = 12,
-        induction_depth: int = 2,
         rule_classes: Optional[Tuple[RuleClassInput, ...]] = None,
     ) -> None:
-        """Validate and store a proved lemma."""
+        """Store a proved lemma (a kernel theorem of this engine)."""
 
-        if lemma.clause.assumptions:
+        if not isinstance(lemma.theorem, K.Theorem):
+            raise ValueError("A lemma must carry a kernel Theorem (e.g. prove(...).theorem).")
+        if lemma.theorem.env is not self.logic:
             raise ValueError(
-                "Only assumption-free lemmas can be registered in this minimal environment."
+                f"Lemma {lemma.name} was proved in a different engine's logic."
             )
-        if lemma.clause.disequalities:
-            raise ValueError(
-                "Only disequality-free lemmas can be registered in this minimal environment."
-            )
-        if goal_equality(lemma.clause.goal) is None:
-            raise ValueError("Lemma goal must be an equality.")
-        _validate_clause_sorts(lemma.clause, self.engine, f"lemma {lemma.name}")
-        if lemma.certificate.clause != lemma.clause:
-            raise ValueError("Lemma certificate root does not match lemma clause.")
-        if not check_certificate(
-            lemma.certificate,
-            self.engine,
-            depth=depth,
-            induction_depth=induction_depth,
-        ):
-            raise ValueError("Lemma certificate failed validation.")
+        existing = self.lemmas.get(lemma.name)
+        if existing is not None and existing.theorem.sequent != lemma.theorem.sequent:
+            raise ValueError(f"A different lemma named {lemma.name} already exists.")
         self.lemmas[lemma.name] = lemma
         self.lemma_rule_classes[lemma.name] = normalize_rule_classes(rule_classes)
+
+    def lemma_rule(self, lemma_name: str, orientation: str = "auto") -> Rule:
+        """A rewrite rule from a lemma ``H |- l = r`` (plain ``H`` become
+        conditions; all variables are pattern variables)."""
+
+        lemma = self.lemmas.get(lemma_name)
+        if lemma is None:
+            raise ValueError(f"Unknown lemma: {lemma_name}")
+        thm = lemma.theorem
+        if any(not h.is_plain for h in thm.hyps):
+            raise ValueError(f"Lemma {lemma_name} has schematic hypotheses.")
+        lhs, rhs = thm.lhs, thm.rhs
+        conditions = tuple(
+            (h.concl.lhs, h.concl.rhs) for h in sorted(thm.hyps, key=str)
+        )
+        flip = _orientation_flips(self.engine.config, lhs, rhs, orientation)
+        if flip:
+            lhs, rhs = rhs, lhs
+        return Rule(
+            lhs,
+            rhs,
+            conditions,
+            skip_decrease_check=orientation == "none" or bool(conditions),
+            name=f"lemma.{lemma_name}",
+            proof=TheoremProof(thm, flip),
+        )
+
+    def register_lemma_rewrite(
+        self,
+        lemma_name: str,
+        scope: str = "lemmas",
+        orientation: str = "auto",
+        rule_classes: Optional[Tuple[RuleClassInput, ...]] = None,
+        rule_name: Optional[str] = None,
+    ) -> Rule:
+        """Orient and register a lemma equality as a rewrite rule."""
+
+        rule = self.lemma_rule(lemma_name, orientation)
+        _validate_rule_sorts(rule, self.engine, f"lemma rewrite {lemma_name}")
+        self.lemma_rewrites[lemma_name] = rule
+        name = rule_name or f"lemma-{lemma_name}"
+        self.named_rules[name] = NamedRuleInfo(
+            rule=rule,
+            source=RuleSource.LEMMA,
+            rule_classes=normalize_rule_classes(
+                rule_classes, default=(rewrite_rule_class(),)
+            ),
+        )
+        self._add_rule_to_scope(scope, name)
+        return rule
+
+    # -- rules and definitions --------------------------------------------------
 
     def register_rule(
         self,
@@ -1020,20 +1197,128 @@ class TheoremEnvironment:
         label: str = "theory rule",
         name: Optional[str] = None,
         rule_classes: Optional[Tuple[RuleClassInput, ...]] = None,
+        source: RuleSource = RuleSource.THEORY,
     ) -> str:
-        """Validate and register a rule into a scope."""
+        """Register a rule into a scope.
+
+        A rule without a ``proof`` is justified on first use: derived from
+        the definitions when possible, otherwise asserted as an axiom.
+        """
 
         _validate_rule_sorts(rule, self.engine, label)
         final_name = name or self._auto_rule_name(rule, scope, label)
+        if rule.name is None:
+            rule = replace(rule, name=final_name, proof=rule.proof)
         self.named_rules[final_name] = NamedRuleInfo(
             rule=rule,
-            source=RuleSource.THEORY,
+            source=source,
             rule_classes=normalize_rule_classes(
                 rule_classes, default=(rewrite_rule_class(),)
             ),
         )
         self._add_rule_to_scope(scope, final_name)
         return final_name
+
+    def define(
+        self,
+        symbol: str,
+        signature: Optional[SortSignature],
+        equations: Sequence[Tuple[Term, Term] | Tuple[Term, Term, str]],
+        scope: str = "definitions",
+        axiomatic: bool = False,
+        precedence: Optional[int] = None,
+        rule_prefix: str = "def-",
+        rule_classes: Optional[Tuple[RuleClassInput, ...]] = None,
+        source: RuleSource = RuleSource.DEFINITION,
+    ) -> Tuple[Rule, ...]:
+        """Define ``symbol`` by equations and register them as rewrite rules.
+
+        ``equations`` are ``(lhs, rhs)`` or ``(lhs, rhs, name)``. The kernel
+        must accept the definition (pattern matching on constructors,
+        structural recursion); pass ``axiomatic=True`` to assert the
+        equations as tracked axioms instead.
+        """
+
+        engine = self.engine
+        if signature is None:
+            signature = engine.get_sort_signature(symbol)
+            if signature is None:
+                raise ValueError(f"Definition of {symbol} needs a signature.")
+        if precedence is not None:
+            existing_rank = engine.config.precedence.get(symbol)
+            if existing_rank is not None and existing_rank != precedence:
+                raise ValueError(
+                    f"Precedence conflict for {symbol}: existing {existing_rank} vs "
+                    f"requested {precedence}."
+                )
+            engine.config.precedence[symbol] = precedence
+        elif symbol not in engine.config.precedence:
+            used = [
+                engine.config.precedence.get(s, 0)
+                for eqn in equations
+                for s in _symbols(eqn[1])
+                if s != symbol
+            ]
+            engine.config.precedence[symbol] = max(used, default=0) + 1
+
+        named: list[Tuple[Term, Term, str]] = []
+        for index, eqn in enumerate(equations):
+            lhs, rhs = eqn[0], eqn[1]
+            eq_name = eqn[2] if len(eqn) == 3 else f"{symbol}.{index}"
+            if not (isinstance(lhs, Fun) and lhs.symbol == symbol):
+                raise ValueError(f"Definition lhs {lhs} must be an application of {symbol}.")
+            named.append((lhs, rhs, str(eq_name)))
+
+        previous_signature = engine.sort_signatures.get(symbol)
+        register_sort_signature(engine, symbol, signature)
+        try:
+            for lhs, rhs, eq_name in named:
+                _validate_rule_sorts(Rule(lhs, rhs), engine, f"definition {eq_name}")
+        except ValueError:
+            if previous_signature is None:
+                del engine.sort_signatures[symbol]
+            else:
+                engine.sort_signatures[symbol] = previous_signature
+            raise
+        rhs_terms = [rhs for _, rhs, _ in named]
+        engine.bridge.sync(terms=rhs_terms, exclude={symbol})
+        engine.bridge.declare_sorts(signature)
+        pairs = [(lhs, rhs) for lhs, rhs, _ in named]
+        if symbol in self.logic.sort_signatures:
+            raise ValueError(
+                f"{symbol} is already declared in the logic (it was used before "
+                "being defined); define it before using it in proofs."
+            )
+        if axiomatic:
+            self.logic.declare_function(symbol, signature)
+            theorems = tuple(
+                engine.bridge.axiom(
+                    f"{rule_prefix}{eq_name}", Sequent.of(Eqn(lhs, rhs))
+                )
+                for lhs, rhs, eq_name in named
+            )
+        else:
+            try:
+                theorems = self.logic.define(symbol, signature, pairs)
+            except K.KernelError as exc:
+                raise ValueError(
+                    f"The kernel rejected the definition of {symbol}: {exc} "
+                    "Pass axiomatic=True to assert the equations as axioms."
+                ) from exc
+        engine.bridge.mark_synced(symbol)
+
+        rules: list[Rule] = []
+        classes = normalize_rule_classes(rule_classes, default=(rewrite_rule_class(),))
+        for (lhs, rhs, eq_name), thm in zip(named, theorems):
+            rule_name = f"{rule_prefix}{eq_name}"
+            rule = Rule(lhs, rhs, name=rule_name, proof=TheoremProof(thm))
+            rules.append(rule)
+            self.named_rules[rule_name] = NamedRuleInfo(
+                rule=rule, source=source, rule_classes=classes
+            )
+            self._add_rule_to_scope(scope, rule_name)
+        self.recursive_definitions[symbol] = tuple(rules)
+        return tuple(rules)
 
     def register_definition(
         self,
@@ -1052,23 +1337,17 @@ class TheoremEnvironment:
                 raise ValueError("Definition lhs must be a function application.")
         if _contains_symbol(rhs, symbol):
             raise ValueError(
-                "Recursive definitions are not supported in this prover core."
+                "Recursive definitions must use register_recursive_definition."
             )
-        if symbol not in self.engine.config.precedence:
-            base = max(self.engine.config.precedence.values(), default=0)
-            self.engine.config.precedence[symbol] = base + 1
-        rule = Rule(lhs, rhs)
-        _validate_rule_sorts(rule, self.engine, f"definition {name}")
-        self.definitions[name] = rule
-        rule_name = f"def-{name}"
-        self.named_rules[rule_name] = NamedRuleInfo(
-            rule=rule,
-            source=RuleSource.DEFINITION,
-            rule_classes=normalize_rule_classes(
-                rule_classes, default=(rewrite_rule_class(),)
-            ),
+        rules = self.define(
+            symbol,
+            None,
+            [(lhs, rhs, name)],
+            scope=scope,
+            rule_classes=rule_classes,
+            rule_prefix="def-",
         )
-        self._add_rule_to_scope(scope, rule_name)
+        self.definitions[name] = rules[0]
 
     def register_recursive_definition(
         self,
@@ -1078,8 +1357,13 @@ class TheoremEnvironment:
         signature: Optional[SortSignature] = None,
         precedence: Optional[int] = None,
         rule_classes: Optional[Tuple[RuleClassInput, ...]] = None,
+        axiomatic: bool = False,
     ) -> Tuple[Rule, ...]:
-        """Register recursive definition equations as scoped rewrite rules."""
+        """Define ``name`` by (recursive) equations; rules ``def-<name>.<i>``.
+
+        The kernel checks the definition is structurally recursive; pass
+        ``axiomatic=True`` to assert the equations as axioms instead.
+        """
 
         if not equations:
             raise ValueError("Recursive definitions require at least one equation.")
@@ -1087,89 +1371,63 @@ class TheoremEnvironment:
             raise ValueError(
                 f"Definition name already used by non-recursive definition: {name}"
             )
-
-        if signature is not None:
-            register_sort_signature(self.engine, name, signature)
-        if precedence is not None:
-            existing_rank = self.engine.config.precedence.get(name)
-            if existing_rank is not None and existing_rank != precedence:
-                raise ValueError(
-                    f"Precedence conflict for {name}: existing {existing_rank} vs "
-                    f"requested {precedence}."
-                )
-            self.engine.config.precedence[name] = precedence
-        elif name not in self.engine.config.precedence:
-            base = max(self.engine.config.precedence.values(), default=0)
-            self.engine.config.precedence[name] = base + 1
-
-        rules: list[Rule] = []
-        for lhs, rhs in equations:
-            match lhs:
-                case Fun(symbol, _):
-                    if symbol != name:
-                        raise ValueError(
-                            f"Recursive definition lhs uses {symbol}, expected {name}."
-                        )
-                case _:
-                    raise ValueError(
-                        "Recursive definition lhs must be a function application."
-                    )
-            rule = Rule(lhs, rhs)
-            _validate_rule_sorts(rule, self.engine, f"recursive definition {name}")
-            if not _decreases(self.engine.config, lhs, rhs):
-                raise ValueError(
-                    f"Recursive definition equation is not decreasing: {lhs} -> {rhs}"
-                )
-            rules.append(rule)
-
         existing = self.recursive_definitions.get(name)
-        registered = tuple(rules)
         if existing is not None:
-            if existing != registered:
+            if tuple((r.lhs, r.rhs) for r in existing) != tuple(equations):
                 raise ValueError(f"Conflicting recursive definition for name: {name}")
             return existing
-
-        self.recursive_definitions[name] = registered
-        classes = normalize_rule_classes(rule_classes, default=(rewrite_rule_class(),))
-        for index, rule in enumerate(registered):
-            rule_name = f"def-{name}.{index}"
-            self.named_rules[rule_name] = NamedRuleInfo(
-                rule=rule,
-                source=RuleSource.DEFINITION,
-                rule_classes=classes,
-            )
-            self._add_rule_to_scope(scope, rule_name)
-        return registered
-
-    def register_lemma_rewrite(
-        self,
-        lemma_name: str,
-        scope: str = "lemmas",
-        orientation: str = "auto",
-        rule_classes: Optional[Tuple[RuleClassInput, ...]] = None,
-    ) -> Rule:
-        """Orient and register a lemma equality as a rewrite rule."""
-
-        lemma = self.lemmas.get(lemma_name)
-        if lemma is None:
-            raise ValueError(f"Unknown lemma: {lemma_name}")
-        eq_goal = goal_equality(lemma.clause.goal)
-        if eq_goal is None:
-            raise ValueError("Lemma goal must be an equality.")
-        lhs, rhs = eq_goal
-        rule = _orient_equality_as_rewrite(self.engine.config, lhs, rhs, orientation)
-        _validate_rule_sorts(rule, self.engine, f"lemma rewrite {lemma_name}")
-        self.lemma_rewrites[lemma_name] = rule
-        rule_name = f"lemma-{lemma_name}"
-        self.named_rules[rule_name] = NamedRuleInfo(
-            rule=rule,
-            source=RuleSource.LEMMA,
-            rule_classes=normalize_rule_classes(
-                rule_classes, default=(rewrite_rule_class(),)
-            ),
+        for lhs, rhs in equations:
+            if not (isinstance(lhs, Fun) and lhs.symbol == name):
+                raise ValueError(
+                    f"Recursive definition lhs {lhs} must be an application of {name}."
+                )
+        rules = self.define(
+            name,
+            signature,
+            [(lhs, rhs, f"{name}.{i}") for i, (lhs, rhs) in enumerate(equations)],
+            scope=scope,
+            axiomatic=axiomatic,
+            precedence=precedence,
+            rule_classes=rule_classes,
         )
-        self._add_rule_to_scope(scope, rule_name)
-        return rule
+        for rule in rules:
+            if not _decreases(self.engine.config, rule.lhs, rule.rhs):
+                raise ValueError(
+                    f"Recursive definition equation is not decreasing: {rule.lhs} -> "
+                    f"{rule.rhs}; give {name} a higher precedence."
+                )
+        return rules
+
+
+def _symbols(term: Term) -> set[str]:
+    out: set[str] = set()
+    stack = [term]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Fun):
+            out.add(current.symbol)
+            stack.extend(current.args)
+    return out
+
+
+def _orientation_flips(config: EngineConfig, lhs: Term, rhs: Term, orientation: str) -> bool:
+    if orientation == "auto":
+        if _decreases(config, lhs, rhs):
+            return False
+        if _decreases(config, rhs, lhs):
+            return True
+        raise ValueError("Lemma cannot be oriented into a decreasing rewrite rule.")
+    if orientation == "lhs_to_rhs":
+        if not _decreases(config, lhs, rhs):
+            raise ValueError("Requested orientation lhs_to_rhs is not decreasing.")
+        return False
+    if orientation == "rhs_to_lhs":
+        if not _decreases(config, rhs, lhs):
+            raise ValueError("Requested orientation rhs_to_lhs is not decreasing.")
+        return True
+    if orientation == "none":
+        return False
+    raise ValueError(f"Unknown orientation: {orientation}")
 
 
 def register_int_lemmas(
@@ -1197,35 +1455,23 @@ def register_int_lemmas(
         )
 
     lemmas_defs = [
-        (
-            "zadd-assoc",
-            Clause((), eq(zadd(zadd(x, y), z), zadd(x, zadd(y, z)))),
-            x,
-            int_scheme,
-        ),
-        (
-            "zneg-involutive",
-            Clause((), eq(zneg(zneg(x)), x)),
-            x,
-            int_scheme,
-        ),
+        ("zadd-assoc", Clause((), eq(zadd(zadd(x, y), z), zadd(x, zadd(y, z)))), x),
+        ("zneg-involutive", Clause((), eq(zneg(zneg(x)), x)), x),
     ]
 
     registered: list[str] = []
-    for name, clause, var, scheme in lemmas_defs:
-        result = prove_checked(
+    for name, clause, var in lemmas_defs:
+        result = prove(
             clause,
             engine,
             depth=depth,
             var=var,
-            scheme=scheme,
+            scheme=int_scheme,
             induction_depth=induction_depth,
         )
-        if result.certificate is None:
+        if result.theorem is None:
             raise RuntimeError(f"Failed to prove lemma: {name} ({result.reason})")
-
-        lemma = Lemma(name=name, clause=clause, certificate=result.certificate)
-        env.register_lemma(lemma, depth=depth, induction_depth=induction_depth)
+        env.register_lemma(Lemma(name, result.theorem))
         env.register_lemma_rewrite(name, scope=scope, orientation="auto")
         registered.append(name)
 

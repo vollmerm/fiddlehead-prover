@@ -6,9 +6,10 @@ primitive inference rules. Everything else (rewriting, the proof waterfall,
 tactics, generalization heuristics) is untrusted. A bug there can make a proof
 fail, but it cannot make a false statement provable.
 
-> Status: the kernel and a proof-producing rewriter (`fiddlehead.logic.conv`)
-> exist and are tested. The main prover (`prove`, `ProofSession`) does not
-> route through the kernel yet; that is the next phase.
+Everything the prover proves goes through the kernel: `prove(...)` returns
+`result.theorem` and `ProofSession.qed()` sets `session.theorem`, both kernel
+theorems. How the untrusted search builds them is described in
+[prover-core.md](prover-core.md#10-kernel-theorems).
 
 ## What you have to trust
 
@@ -56,6 +57,7 @@ Many-sorted, polymorphic, equational Horn logic over free datatypes.
 | `explode(th, e)` | `G |- C(..) = D(..)`, distinct constructors | `G |- e` |
 | `injective(th, i)` | `G |- C(a..) = C(b..)` | `G |- ai = bi` |
 | `induct(plan, env, cases)` | each obligation | the target sequent |
+| `env.axiom_induction(name, sort, cases)` | | an induction principle for an abstract sort (an axiom) |
 | `ac_eq(assoc, comm, l, r)` | proved assoc/comm theorems | `|- l = r` if AC-equal |
 
 ### Induction
@@ -90,6 +92,9 @@ variables. Each recursive constructor argument `a` gets a schematic IH
   It returns the defining equations as theorems.
 - `axiom(name, sequent)` asserts anything. Every theorem that uses it records
   `name` in `axioms`.
+- `axiom_induction(name, sort, cases)` asserts that the listed functions
+  generate an abstract sort, e.g. `z0`, `zsucc`, `zpred` for `Int`. Induction
+  on that sort then records `name`.
 
 The environment starts with `Bool` (`true`, `false`), the primitive `eq`,
 and definitions of `not`, `and`, `or`, `if`, and `neq`.

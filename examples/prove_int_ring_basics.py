@@ -8,6 +8,8 @@ if str(SRC) not in sys.path:
 
 from fiddlehead import *
 
+INT_AC_AXIOMS = {"zadd-assoc", "zadd-comm", "zmul-assoc", "zmul-comm"}
+
 
 def run_proof(name: str, clause: Clause, engine: Engine, depth: int = 10) -> None:
     ok = prove(clause, engine, depth=depth)
@@ -15,6 +17,11 @@ def run_proof(name: str, clause: Clause, engine: Engine, depth: int = 10) -> Non
     print("Goal:", clause.goal)
     print("Proved:", ok)
     assert ok, f"Expected proof to succeed: {name}"
+    # Int is axiomatic: proofs may only rely on the int theory's axioms.
+    print("Axioms:", sorted(ok.theorem.axioms) or "none")
+    assert all(
+        a.startswith("theory.core.int.") or a in INT_AC_AXIOMS for a in ok.theorem.axioms
+    )
     print(render_proof_trace(ok.trace))
 
 

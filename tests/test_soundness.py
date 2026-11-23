@@ -75,12 +75,28 @@ def test_prove_rejects_false_goal(index, generalize, destructor_elim):
         assert not result, f"{name} proved with {kwargs}"
 
 
-@pytest.mark.parametrize("index", range(len(_false_goals())))
-def test_prove_checked_rejects_false_goal(index):
+def _true_goals():
+    x = V("x", "Nat")
+    y = V("y", "Nat")
+    xs = V("xs", "List")
+    ys = V("ys", "List")
+    return [
+        (Clause((), eq(add(x, zero), x)), x),
+        (Clause((), eq(length(append(xs, ys)), add(length(xs), length(ys)))), xs),
+        (Clause((), eq(add(x, y), add(y, x))), x),
+        (Clause(((y, zero),), eq(add(x, y), x)), x),
+    ]
+
+
+@pytest.mark.parametrize("index", range(len(_true_goals())))
+def test_proofs_are_axiom_free_kernel_theorems(index):
     engine = _engine()
-    name, clause, var = _false_goals()[index]
-    result = prove_checked(clause, engine, var=var, induction_depth=2)
-    assert not result, f"{name} proved by prove_checked"
+    clause, var = _true_goals()[index]
+    result = prove(clause, engine, var=var, induction_depth=2)
+    assert result and result.theorem is not None
+    assert result.theorem.axioms == frozenset()
+    assert result.theorem.concl.lhs == clause.goal.args[0]
+    assert result.theorem.concl.rhs == clause.goal.args[1]
 
 
 def test_session_induction_ih_respects_assumptions():

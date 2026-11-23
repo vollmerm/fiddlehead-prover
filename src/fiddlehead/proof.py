@@ -10,7 +10,7 @@ and can produce/check compact proof certificates.
 from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
-from .kernel import (
+from .rewrite import (
     Context,
     Engine,
     InductionScheme,

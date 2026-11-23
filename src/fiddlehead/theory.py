@@ -14,7 +14,7 @@ from fnmatch import fnmatch
 from types import ModuleType
 from typing import Dict, Optional, Tuple
 
-from .kernel import (
+from .rewrite import (
     Engine,
     EngineConfig,
     InductionScheme,

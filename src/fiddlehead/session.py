@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Dict, Optional, Tuple
 
-from .kernel import (
+from .rewrite import (
     Engine,
     InductionScheme,
     Rule,

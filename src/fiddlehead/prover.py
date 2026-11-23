@@ -34,11 +34,11 @@ Public API (small, stable surface — see ``__all__``):
 
 Advanced names (TypeVar, Fun, EngineConfig, rule classes, trace internals, ...)
 are not star-exported; import them explicitly from this module or from the
-submodule that defines them (fiddlehead.syntax, .kernel, .proof, .trace,
+submodule that defines them (fiddlehead.syntax, .rewrite, .proof, .trace,
 .rule_classes, .generalize, .theory).
 """
 
-from .kernel import (
+from .rewrite import (
     Context,
     Engine,
     EngineConfig,

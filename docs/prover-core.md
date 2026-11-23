@@ -2,7 +2,7 @@
 
 Fiddlehead is a small first-order theorem prover written to be read as well as
 used. The public API comes through `fiddlehead.prover`; the implementation
-lives in focused modules under `src/fiddlehead/`: `syntax.py`, `kernel.py`,
+lives in focused modules under `src/fiddlehead/`: `syntax.py`, `rewrite.py`,
 `proof.py`, `theory.py`, `session.py`, `trace.py`, and `validation.py`.
 
 The design follows one idea: rewrite terms as far as possible, use contextual

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Rewriting kernel and engine state for normalization/proof operations.
+"""Rewriting engine and state for normalization/proof operations (untrusted).
 
 The kernel owns rewrite rules, context equalities, indexing, congruence
 reasoning, memoization, and induction-scheme registration. Higher-level proof

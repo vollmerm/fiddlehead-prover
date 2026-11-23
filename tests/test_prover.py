@@ -1350,7 +1350,7 @@ def test_ac_and_non_ac_mixed_normalization() -> None:
 def test_context_equality_classification() -> None:
     """Test that ground, substitution, and rewrite equalities are properly classified."""
     from fiddlehead.proof import _build_context
-    from fiddlehead.kernel import is_ground, _build_eq_classes, _schematic_rules
+    from fiddlehead.rewrite import is_ground, _build_eq_classes, _schematic_rules
 
     reset_var_interner()
     x = V("x")

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Set
 
-from .kernel import Engine, InductionScheme, get_induction_scheme_for_sort
+from .rewrite import Engine, InductionScheme, get_induction_scheme_for_sort
 from .syntax import Fun, Term, Var, contains_var
 
 if TYPE_CHECKING:

@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 
-from .kernel import Engine, InductionScheme, is_ground
+from .rewrite import Engine, InductionScheme, is_ground
 from .syntax import Fun, Term, V, Var, _VAR_NAME_SORT, apply_subst, contains_var
 
 if TYPE_CHECKING:

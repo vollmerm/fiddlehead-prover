@@ -15,6 +15,8 @@ Fiddlehead works with first-order terms and equality goals. It can:
 - prove simple clauses by simplification, branching, and induction
 - infer and check sorts
 - load small theories with scoped rewrites and induction schemes
+- explain failed proofs: counterexamples, stuck goals, and suggested lemmas
+  (which it can also prove for you with `speculate=1`)
 - check every proof in a small LCF-style kernel ([`docs/kernel.md`](docs/kernel.md)):
   a successful proof is a kernel theorem that lists the axioms it depends on
 

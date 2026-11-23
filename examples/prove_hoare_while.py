@@ -309,13 +309,13 @@ def main() -> None:
         "eval_a": 5,
         "eval_b": 5,
         "exec": 5,
-        "nat_of": 5,
+        "nat_of": 4,
         "bassn": 4,
         "and_a": 3,
         "not_a": 4,
         "aeq": 5,
         "holds": 5,
-        "hoare": 2,
+        "hoare": 6,
     }
     engine.config.precedence.update(precedence)
 
@@ -420,6 +420,9 @@ def main() -> None:
         ),
         "imp_def",
         name="exec_while",
+        # Unfolding a loop does not terminate in general, so this rule is
+        # not used for automatic rewriting: apply it by name in a session.
+        rule_classes=(),
     )
     env.register_rule(
         Rule(

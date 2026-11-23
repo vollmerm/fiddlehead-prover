@@ -155,6 +155,43 @@ goal = Clause((), eq(get(put(put(m, k1, v1), k2, v2), k1), some(v1)), ((k2, k1),
 
 That means "prove the goal assuming `k2 != k1`."
 
+### Writing goals as text: `parse`
+
+`parse(text, engine)` builds a `Clause`; identifiers with a registered
+signature are function symbols, everything else is a variable whose sort is
+inferred:
+
+```python
+goal = parse("append(append(xs, ys), zs) = append(xs, append(ys, zs))", engine)
+goal = parse("x = 0, y != 2 |- add(x, y) = y", engine)   # assumptions |- goal
+goal = parse("length(xs) = 0 ==> xs = nil", engine)       # ==>, /\, \/, ~
+term = parse_term("add(x, 3)", engine)                    # 3 is S(S(S(0)))
+```
+
+## Declaring functions and lemmas
+
+For scripts, these one-call helpers declare things in the kernel and keep
+the engine in sync (signatures, precedences, induction schemes):
+
+```python
+declare_datatype(engine, "Tree", [("leaf", []), ("node", ["Tree", "Nat", "Tree"])])
+declare_function(engine, "f", (["Nat"], "Nat"))          # uninterpreted
+define(engine, "mirror", (["Tree"], "Tree"), [
+    (mirror(leaf), leaf),
+    (mirror(node(l, v, r)), node(mirror(r), v, mirror(l))),
+])
+thm = lemma(engine, "mirror-mirror", "mirror(mirror(t)) = t")
+```
+
+`define` checks the definition in the kernel (pass `axiomatic=True` to assert
+it instead) and gives it a precedence above the symbols it uses. `lemma`
+proves the statement (choosing the induction variable unless `var=` is
+given), registers it, and activates it as a rewrite rule; on failure it
+raises `ProofFailed` with the full failure report. `make_engine(...,
+signatures={...}, precedence={...})` declares symbols before the initial
+rules are checked. To package declarations, use `TheoryBuilder` (`datatype`,
+`function`, `define`, `lemma`, `rule`, then `build()`).
+
 ## Core proof functions
 
 The automated prover now runs a waterfall-style search. In broad terms it
@@ -247,6 +284,27 @@ variable/scheme sort mismatch, or a variable that does not occur in the
 clause. A falsy result therefore always means the search itself failed —
 check `result.reason` and `result.trace`.
 
+### When a proof fails: `render_failure(result)`
+
+A failed result carries a `counterexample` (when small instances show the
+goal is false), the `stuck` goals, and lemma `suggestions`:
+
+```python
+result = prove(parse("rev(rev(xs)) = xs", engine), engine, auto_induction=True)
+print(render_failure(result))
+# Stuck goal 1: ...
+#   IH.0: rev(rev(xs_cons_1)) = xs_cons_1
+#   |- rev(append(rev(xs_cons_1), cons(xs_cons_0, nil))) = cons(xs_cons_0, xs_cons_1)
+# Lemmas that might help (not refuted by testing):
+#   rev(append(u0, cons(xs_cons_0, nil))) = cons(xs_cons_0, rev(u0))
+
+result = prove(goal, engine, auto_induction=True, speculate=1)  # proves the lemma too
+```
+
+`find_counterexample(clause, engine)` runs the counterexample search on its
+own. A rule that could never fire raises `RuleError` when registered; a
+looping rule makes normalization raise `NormalizationDiverged`.
+
 ### `result.theorem`: the kernel theorem
 
 Every successful proof produces a theorem of the trusted kernel (see
@@ -294,6 +352,20 @@ print(session.format_ihs())
 
 Rule registration also auto-generates a usable name when `name=` is omitted,
 which makes anonymous REPL registrations available to `rewrite_by_name(...)`.
+
+Beyond `simp`, `induct`, `split`, rewriting and `exact`, sessions offer:
+
+```python
+session.induct(xs, arbitrary=[acc])   # generalize acc in the IH
+session.cases(xs)                     # one goal per constructor (also Booleans)
+session.have("snoc", "rev(append(u, cons(h, nil))) = cons(h, rev(u))")
+session.apply("my-lemma")             # goal := the lemma's hypotheses
+session.intro()                       # implies(a, b): assume a, prove b
+session.undo()
+print(session.show())                 # numbered hypotheses and the goal
+```
+
+A failing tactic's error lists the rules that match the current goal.
 
 ## Worked example: natural-number proof
 
@@ -353,6 +425,7 @@ print(render_proof_trace(result.trace))
 | `prove_length_append.py` | same as above, plus installing both `nat_theory()` and `list_theory()` |
 | `prove_map_theorems.py` | `Clause(..., disequalities=...)` and `simplify_clause` |
 | `prove_map_aggregation.py` | `register_recursive_definition`, `SortSignature`, `prove` |
+| `prove_with_diagnostics.py` | `parse`, `define`, `lemma`, `render_failure`, `speculate=`, session `induct(arbitrary=...)` |
 
 The remaining examples go a step further and extend the prover with custom sort
 signatures, rewrite rules, or induction schemes. Those are public APIs too, but

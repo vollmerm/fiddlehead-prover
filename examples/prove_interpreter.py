@@ -164,7 +164,7 @@ def main() -> None:
         "nat_of",
         SortSignature((TypeConst("Option", (TypeConst("Nat"),)),), TypeConst("Nat")),
     )
-    engine.config.precedence["nat_of"] = 5
+    engine.config.precedence["nat_of"] = 4
 
     register_recursive_definition(
         engine,
@@ -210,7 +210,11 @@ def main() -> None:
     env.register_rule(exec_seq_rule, scope="imp_def", label="exec_seq")
     env.register_rule(exec_if_true_rule, scope="imp_def", label="exec_if_true")
     env.register_rule(exec_if_false_rule, scope="imp_def", label="exec_if_false")
-    env.register_rule(exec_while_rule, scope="imp_def", label="exec_while")
+    # Unfolding a loop does not terminate in general, so this rule is only
+    # available by name (e.g. ProofSession.rewrite_first), not to the simplifier.
+    env.register_rule(
+        exec_while_rule, scope="imp_def", label="exec_while", rule_classes=()
+    )
 
     env._sync_engine_rules()
 

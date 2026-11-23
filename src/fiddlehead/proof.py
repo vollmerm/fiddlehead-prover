@@ -18,7 +18,7 @@ hypotheses.
 
 from dataclasses import dataclass, field, replace
 import os
-from typing import Callable, Dict, FrozenSet, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, FrozenSet, Optional, Sequence, Tuple
 
 from .certify import Pf, ReplayError, force, sym as pf_sym, trans as pf_trans
 from .logic import kernel as K
@@ -27,6 +27,7 @@ from .rewrite import (
     Context,
     Engine,
     InductionScheme,
+    NormalizationDiverged,
     Rule,
     _term_key,
     get_induction_scheme,
@@ -42,6 +43,10 @@ from .trace import ProofNode, ProofTrace, _new_node
 from .validation import _validate_clause_sorts, _validate_rule_sorts
 from .generalize import destructor_elim_clause, generalize_clause
 from .select_induction import _vars_in_clause, choose_induction_var
+from .testing import Counterexample, find_counterexample
+
+if TYPE_CHECKING:
+    from .rewrite import EngineConfig
 
 Back = Callable[[K.Theorem], K.Theorem]
 Combine = Callable[[Sequence[K.Theorem]], K.Theorem]
@@ -322,18 +327,21 @@ def _ih_rule(hyp: Hyp, index: int) -> Rule:
 
 
 def induction_step(
-    clause: Clause, var: Var, engine: Engine
+    clause: Clause, var: Var, engine: Engine, arbitrary: Sequence[Var] = ()
 ) -> Optional[Tuple[list[Clause], Combine, K.InductionPlan]]:
     """Structural induction on ``var`` (the kernel computes the cases).
 
     The motive is ``forall y. (H_x -> goal)`` where ``H_x`` are the
     assumptions and disequalities mentioning ``var`` and ``y`` are the
     variables that occur only in the goal (they are generalized in the IH).
-    IHs mentioning ``var`` are dropped. Returns ``None`` when induction on
-    ``var`` does not apply.
+    IHs mentioning ``var`` are dropped. ``arbitrary`` names more variables
+    to generalize (Isabelle's ``arbitrary:``); assumptions mentioning them
+    become IH conditions. Returns ``None`` when induction on ``var`` does not
+    apply.
     """
 
-    kept_ihs = tuple(ih for ih in clause.ihs if not _ih_mentions(ih, {var}))
+    extra = {v for v in arbitrary if v != var}
+    kept_ihs = tuple(ih for ih in clause.ihs if not _ih_mentions(ih, {var} | extra))
     base = replace(clause, ihs=kept_ihs)
     hyp_vars: set[Var] = set()
     for left, right in base.assumptions + base.disequalities:
@@ -342,18 +350,18 @@ def induction_step(
         hyp = _ih_hyp(ih)
         if hyp is not None:
             hyp_vars |= hyp.free_vars()
-    arbitrary = sorted(
-        (v for v in term_vars(base.goal) if v not in hyp_vars and v != var),
+    generalized = sorted(
+        {v for v in term_vars(base.goal) if v not in hyp_vars and v != var} | extra,
         key=lambda v: v.name,
     )
     target = clause_sequent(base)
     _sync_symbols(base, engine)
     try:
-        plan = K.induction_obligations(engine.logic, target, var, arbitrary)
+        plan = K.induction_obligations(engine.logic, target, var, generalized)
     except ValueError:
         return None
 
-    motive = {var, *arbitrary}
+    motive = {var, *generalized}
     branches: list[Clause] = []
     for obligation, ctor_term in zip(plan.obligations, plan.constructor_terms):
         step = {var: ctor_term}
@@ -537,11 +545,40 @@ def clause_is_unsatisfiable(clause: Clause, engine: Engine) -> bool:
     A contradiction occurs when a disequality (lhs ≠ rhs) is provably true
     under the contextual equalities from assumptions.
     """
-    local = _local_engine_for_clause(clause, engine)
-    for dl, dr in clause.disequalities:
-        if local.holds(dl, dr) is not None:
-            return True
-    return False
+    return _contradiction(clause, engine) is not None
+
+
+def _contradiction(clause: Clause, engine: Engine) -> Optional[Callable[[], K.Theorem]]:
+    """If a disequality ``a != b`` is contradicted by the assumptions, a way
+    to prove the clause (anything follows from ``true = false``)."""
+
+    logic = engine.logic
+    for left, right in clause.assumptions:
+        # An assumption equating distinct constructors is absurd.
+        if engine.bridge.distinct(left, right) is not None:
+
+            def from_clash(left: Term = left, right: Term = right) -> K.Theorem:
+                return K.explode(K.assume(logic, Eqn(left, right)), Eqn(clause.goal, true))
+
+            return from_clash
+    if not clause.disequalities:
+        return None
+    # Decide the equality from the assumptions alone (with the disequality in
+    # context, ``holds`` would refuse to equate its two sides).
+    local = engine.derive(_build_context(clause.assumptions, (), clause.ihs))
+    for left, right in clause.disequalities:
+        proof = local.holds(left, right)
+        if proof is None:
+            continue
+        diseq = engine.bridge.assume(App("eq", left, right), false)
+        is_true = engine.bridge.eq_true(proof)
+
+        def build(is_true: Pf = is_true, diseq: Pf = diseq) -> K.Theorem:
+            absurd = K.trans(K.sym(force(is_true)), force(diseq))
+            return K.explode(absurd, Eqn(clause.goal, true))
+
+        return build
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -820,6 +857,121 @@ def split_combine(clause: Clause, engine: Engine) -> Combine:
     return combine
 
 
+def _def_step(logic: K.LogicEnv, symbol: str, index: int, target: Term) -> K.Theorem:
+    """The ``index``-th defining equation of ``symbol``, instantiated so its
+    left-hand side is ``target``."""
+
+    thm = logic.definition_theorems(symbol)[index]
+    subst = match(thm.lhs, target)
+    if subst is None:
+        raise ReplayError(f"{target} is not an instance of {thm.lhs}")
+    return K.inst(thm, subst)
+
+
+def _hyp_pair(term: Term, value: Term) -> Tuple[str, Tuple[Term, Term]]:
+    """How the clause records ``term = value`` for a Boolean ``term``:
+    ``eq(l, r) = true`` as the assumption ``l = r``, ``eq(l, r) = false``
+    as the disequality ``l != r``, anything else as an assumption."""
+
+    if isinstance(term, Fun) and term.symbol == "eq" and len(term.args) == 2:
+        left, right = term.args
+        return ("assumption" if value == true else "disequality", (left, right))
+    return ("assumption", (term, value))
+
+
+def _with_hyp(clause: Clause, term: Term, value: Term, goal: Term) -> Clause:
+    kind, pair = _hyp_pair(term, value)
+    if kind == "assumption":
+        return replace(clause, assumptions=clause.assumptions + (pair,), goal=goal)
+    return replace(clause, disequalities=clause.disequalities + (pair,), goal=goal)
+
+
+def _as_bool_hyp(logic: K.LogicEnv, thm: K.Theorem, term: Term) -> K.Theorem:
+    """Replace a hypothesis ``l = r`` (recorded for ``eq(l, r) = true``) by
+    ``eq(l, r) = true`` itself, so ``bool_cases`` can discharge it."""
+
+    if isinstance(term, Fun) and term.symbol == "eq" and len(term.args) == 2:
+        hyp = Hyp.plain(Eqn(term.args[0], term.args[1]))
+        if hyp in thm.hyps:
+            thm = K.cut(thm, hyp, K.eq_elim(K.assume(logic, Eqn(term, true))))
+    return thm
+
+
+def decompose_clause(
+    clause: Clause, engine: Engine
+) -> Optional[Tuple[list[Clause], Combine]]:
+    """Break a goal built from ``implies``/``and``/``or``/``not``:
+
+    * ``implies(a, b)``: prove ``b`` assuming ``a``;
+    * ``and(a, b)``: prove ``a`` and ``b``;
+    * ``or(a, b)``: prove ``b`` assuming ``a`` is false;
+    * ``not(a)``: prove ``a = false``.
+    """
+
+    goal = clause.goal
+    if not (isinstance(goal, Fun) and goal.symbol in ("implies", "and", "or", "not")):
+        return None
+    logic = engine.logic
+
+    def cong_first(value: Term) -> K.Theorem:
+        """``goal = goal[arg0 := value]`` from the hypothesis ``arg0 = value``."""
+
+        assert isinstance(goal, Fun)
+        first = goal.args[0]
+        args = [K.assume(logic, Eqn(first, value))] + [K.refl(logic, a) for a in goal.args[1:]]
+        return K.cong(logic, goal.symbol, args)
+
+    if goal.symbol == "implies":
+        premise, conclusion = goal.args
+
+        def combine_implies(thms: Sequence[K.Theorem]) -> K.Theorem:
+            (thm,) = thms
+            on_true = K.trans(
+                K.trans(cong_first(true), _def_step(logic, "implies", 0, Fun("implies", (true, conclusion)))),
+                _as_bool_hyp(logic, thm, premise),
+            )
+            on_false = K.trans(
+                cong_first(false), _def_step(logic, "implies", 1, Fun("implies", (false, conclusion)))
+            )
+            return K.bool_cases(premise, on_true, on_false)
+
+        return [_with_hyp(clause, premise, true, conclusion)], combine_implies
+
+    if goal.symbol == "and":
+        left, right = goal.args
+
+        def combine_and(thms: Sequence[K.Theorem]) -> K.Theorem:
+            both = K.cong(logic, "and", list(thms))
+            return K.trans(both, _def_step(logic, "and", 0, Fun("and", (true, true))))
+
+        return [replace(clause, goal=left), replace(clause, goal=right)], combine_and
+
+    if goal.symbol == "or":
+        left, right = goal.args
+
+        def combine_or(thms: Sequence[K.Theorem]) -> K.Theorem:
+            (thm,) = thms
+            on_true = K.trans(cong_first(true), _def_step(logic, "or", 0, Fun("or", (true, right))))
+            on_false = K.trans(
+                K.trans(cong_first(false), _def_step(logic, "or", 1, Fun("or", (false, right)))),
+                thm,
+            )
+            return K.bool_cases(left, on_true, on_false)
+
+        return [_with_hyp(clause, left, false, right)], combine_or
+
+    (inner,) = goal.args
+
+    def combine_not(thms: Sequence[K.Theorem]) -> K.Theorem:
+        (thm,) = thms
+        is_false = K.eq_elim(thm)
+        return K.trans(
+            K.cong(logic, "not", [is_false]), _def_step(logic, "not", 1, Fun("not", (false,)))
+        )
+
+    return [replace(clause, goal=App("eq", inner, false))], combine_not
+
+
 # ---------------------------------------------------------------------------
 # Generalization and destructor elimination
 # ---------------------------------------------------------------------------
@@ -1043,9 +1195,13 @@ class _SearchStats:
 
     depth_exhausted: bool = False
     replay_errors: list[str] = field(default_factory=list)
+    divergences: list[str] = field(default_factory=list)
+    stuck: list["StuckGoal"] = field(default_factory=list)
 
 
 def _failure_reason(stats: _SearchStats, depth: int) -> str:
+    if stats.divergences:
+        return stats.divergences[0]
     if stats.depth_exhausted:
         return f"search depth exhausted (depth={depth}); retry with a larger depth"
     if stats.replay_errors:
@@ -1069,6 +1225,10 @@ class ProofResult:
     trace: ProofTrace
     reason: Optional[str] = None
     theorem: Optional[K.Theorem] = None
+    stuck: Tuple["StuckGoal", ...] = ()
+    counterexample: Optional[Counterexample] = None
+    suggestions: Tuple[Clause, ...] = ()
+    lemmas: Tuple[K.Theorem, ...] = ()
 
     def __bool__(self) -> bool:
         return self.ok
@@ -1138,6 +1298,44 @@ def _prove_with_waterfall_impl(
     auto_induction: bool,
     proof_node: Optional[ProofNode],
 ) -> Optional[K.Theorem]:
+    """Prove ``clause``; return its theorem or ``None``.
+
+    A normalization that diverges fails this branch (and is reported)."""
+
+    try:
+        return _waterfall_node(
+            clause,
+            search,
+            depth,
+            var,
+            scheme,
+            induction_depth,
+            generalize,
+            destructor_elim,
+            auto_induction,
+            proof_node,
+        )
+    except NormalizationDiverged as exc:
+        if str(exc) not in search.stats.divergences:
+            search.stats.divergences.append(str(exc))
+        if proof_node is not None:
+            proof_node.note += " [normalization diverged]"
+            proof_node.solved = False
+        return None
+
+
+def _waterfall_node(
+    clause: Clause,
+    search: _Search,
+    depth: int,
+    var: Optional[Var],
+    scheme: Optional[InductionScheme],
+    induction_depth: int,
+    generalize: bool,
+    destructor_elim: bool,
+    auto_induction: bool,
+    proof_node: Optional[ProofNode],
+) -> Optional[K.Theorem]:
     """Prove ``clause``; return its theorem or ``None``."""
 
     engine = search.engine
@@ -1146,6 +1344,7 @@ def _prove_with_waterfall_impl(
         proof_node.note = f"depth={depth}"
     if depth <= 0:
         stats.depth_exhausted = True
+        stats.stuck.append(StuckGoal(clause, "search depth exhausted"))
         _mark(proof_node, False)
         return None
 
@@ -1176,13 +1375,14 @@ def _prove_with_waterfall_impl(
     simplified, simplify_back = simplify_clause_pf(clause, engine)
     if proof_node is not None:
         proof_node.children.append(_new_node("waterfall-simplify", simplified))
-    if clause_is_unsatisfiable(simplified, engine):
-        if proof_node is not None:
-            proof_node.children.append(_new_node("waterfall-prune", simplified))
-        _mark(proof_node, False)
-        return None
     if clause_solved(simplified):
         return succeed(lambda: simplify_back(solved_theorem(engine)))
+    contradiction = _contradiction(simplified, engine)
+    if contradiction is not None:
+        # Contradictory assumptions: the branch holds vacuously.
+        if proof_node is not None:
+            proof_node.children.append(_new_node("waterfall-contradiction", simplified))
+        return succeed(lambda: simplify_back(contradiction()))
 
     branches = split_clause(simplified)
     if len(branches) > 1:
@@ -1207,6 +1407,28 @@ def _prove_with_waterfall_impl(
         result = succeed(lambda: simplify_back(combine(branch_thms)))
         split_node.solved = result is not None
         return result
+
+    decomposed = decompose_clause(simplified, engine)
+    if decomposed is not None:
+        parts, combine_parts = decomposed
+        dec_node = _new_node("waterfall-decompose", simplified, note=f"parts={len(parts)}")
+        if proof_node is not None:
+            proof_node.children.append(dec_node)
+        part_thms: list[K.Theorem] = []
+        for index, part in enumerate(parts):
+            child = _new_node("waterfall-branch", part, note=f"index={index}")
+            dec_node.children.append(child)
+            part_thm = recurse(part, child, depth - 1)
+            if part_thm is None:
+                break
+            part_thms.append(part_thm)
+        if len(part_thms) == len(parts):
+            result = succeed(lambda: simplify_back(combine_parts(part_thms)))
+            dec_node.solved = result is not None
+            return result
+        dec_node.solved = False
+        _mark(proof_node, False)
+        return None
 
     forward = forward_chain_clause_pf(simplified, engine)
     if forward is not None and forward[0] != simplified:
@@ -1310,6 +1532,13 @@ def _prove_with_waterfall_impl(
             _mark(proof_node, False)
             return None
 
+    if chosen_var is None:
+        why = "no rule applies, and no induction variable was given or chosen"
+    elif induction_depth <= 0:
+        why = "no rule applies (inside an induction case; induction_depth exhausted)"
+    else:
+        why = f"no rule applies, and induction on {chosen_var} does not apply"
+    stats.stuck.append(_stuck_goal(simplified, why))
     _mark(proof_node, False)
     return None
 
@@ -1325,6 +1554,8 @@ def prove(
     generalize: bool = True,
     destructor_elim: bool = True,
     auto_induction: bool = False,
+    speculate: int = 0,
+    diagnose: bool = True,
 ) -> ProofResult:
     """Prove a clause with the waterfall search.
 
@@ -1336,6 +1567,12 @@ def prove(
     let the prover pick the variable. Invalid induction requests (unknown
     scheme, sort mismatch, variable not in the clause) raise ``ValueError``
     rather than failing silently.
+
+    On failure (with ``diagnose``), the result carries stuck goals, a
+    counterexample if small instances refute the goal, and lemma
+    suggestions. With ``speculate=n``, up to ``n`` levels of suggested
+    lemmas are proved and used (ACL2-style lemma speculation); they are
+    reported in ``result.lemmas``.
     """
 
     chosen_scheme = _validate_induction_request(
@@ -1361,9 +1598,45 @@ def prove(
             auto_induction,
             root,
         )
-    if thm is None:
-        return ProofResult(ok=False, trace=trace, reason=_failure_reason(stats, depth))
-    return ProofResult(ok=True, trace=trace, theorem=statement_theorem(thm))
+    if thm is not None:
+        return ProofResult(ok=True, trace=trace, theorem=statement_theorem(thm))
+    reason = _failure_reason(stats, depth)
+    if not diagnose:
+        return ProofResult(ok=False, trace=trace, reason=reason, stuck=tuple(stats.stuck))
+    counterexample = _safe_counterexample(clause, engine)
+    if counterexample is not None:
+        reason = f"the goal is false: {counterexample}"
+        suggestions: Tuple[Clause, ...] = ()
+    else:
+        suggestions = tuple(suggest_lemmas(stats.stuck, engine))
+    failed = ProofResult(
+        ok=False,
+        trace=trace,
+        reason=reason,
+        stuck=_dedupe_stuck(stats.stuck),
+        counterexample=counterexample,
+        suggestions=suggestions,
+    )
+    if speculate > 0 and suggestions:
+        retried = _speculate(
+            clause,
+            engine,
+            suggestions,
+            speculate,
+            dict(
+                depth=depth,
+                var=var,
+                scheme=scheme,
+                scheme_name=scheme_name,
+                induction_depth=induction_depth,
+                generalize=generalize,
+                destructor_elim=destructor_elim,
+                auto_induction=auto_induction,
+            ),
+        )
+        if retried is not None:
+            return retried
+    return failed
 
 
 def _sync_symbols(clause: Clause, engine: Engine) -> None:
@@ -1385,3 +1658,408 @@ def _get_scheme_for_sort(engine: Engine, sort: str) -> Optional[InductionScheme]
         if scheme.sort == sort:
             return scheme
     return None
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics: stuck goals, lemma suggestions, speculation
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StuckGoal:
+    """A goal where the search stopped.
+
+    ``blocking`` is the subterm the proof got stuck on, when one can be
+    identified (for an induction step: where the IH failed to apply), and
+    ``notes`` say which induction hypotheses did not apply.
+    """
+
+    clause: Clause
+    reason: str
+    blocking: Optional[Term] = None
+    notes: Tuple[str, ...] = ()
+
+
+def _subterms(term: Term) -> list[Term]:
+    out = [term]
+    if isinstance(term, Fun):
+        for arg in term.args:
+            out.extend(_subterms(arg))
+    return out
+
+
+def _matches_somewhere(rule: Rule, term: Term) -> bool:
+    return any(match_rule(rule, sub) is not None for sub in _subterms(term))
+
+
+def _stuck_goal(clause: Clause, reason: str) -> StuckGoal:
+    notes: list[str] = []
+    blocking: Optional[Term] = None
+    for index, ih in enumerate(clause.ihs):
+        if ih.name is not None and ih.name.startswith("lemma."):
+            continue
+        name = ih.name or f"IH.{index}"
+        if _matches_somewhere(ih, clause.goal):
+            continue
+        if not isinstance(ih.rhs, Var) and _matches_somewhere(ih.flipped(), clause.goal):
+            continue
+        notes.append(f"{name} ({ih.lhs} = {ih.rhs}) does not match the goal")
+        if blocking is None:
+            blocking = _blocking_term(clause.goal, ih)
+    return StuckGoal(clause, reason, blocking, tuple(notes))
+
+
+def _blocking_term(goal: Term, ih: Rule) -> Optional[Term]:
+    """The outermost non-constructor subterm of a goal side that contains a
+    piece of the IH's left-hand side: where a lemma is needed so the IH can
+    apply."""
+
+    pieces = [
+        t
+        for t in _subterms(ih.lhs)[1:]
+        if isinstance(t, Fun) and term_vars(t) and not term_vars(t) - ih.rigid
+    ]
+    sides = goal.args if isinstance(goal, Fun) and goal.symbol == "eq" else (goal,)
+    for side in sides:
+        for sub in _subterms(side):
+            if isinstance(sub, Fun) and any(_term_contains(sub, p) and sub != p for p in pieces):
+                return sub
+    return None
+
+
+def _dedupe_stuck(stuck: Sequence[StuckGoal]) -> Tuple[StuckGoal, ...]:
+    seen: set[Term] = set()
+    out: list[StuckGoal] = []
+    # Induction steps (goals with IHs) are the most informative.
+    for goal in sorted(stuck, key=lambda g: (not g.clause.ihs, not g.notes)):
+        key = clause_sequent(goal.clause).concl.lhs
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(goal)
+    return tuple(out)
+
+
+def _safe_counterexample(clause: Clause, engine: Engine) -> Optional[Counterexample]:
+    try:
+        return find_counterexample(clause, engine)
+    except Exception:  # diagnostics must never turn a failure into a crash
+        return None
+
+
+def _sort_name(term: Term, engine: Engine) -> Optional[str]:
+    from .validation import infer_type
+    from .syntax import TypeConst
+
+    try:
+        inferred = infer_type(term, engine)
+    except ValueError:
+        return None
+    return inferred.name if isinstance(inferred, TypeConst) else None
+
+
+def _is_constructor_app(term: Term, engine: Engine) -> bool:
+    return isinstance(term, Fun) and term.symbol in engine.logic.constructors
+
+
+def _generalize_terms(
+    left: Term, right: Term, targets: Sequence[Term], engine: Engine
+) -> Tuple[Term, Term]:
+    """Replace each target term by a fresh variable on both sides."""
+
+    used = {v.name for v in term_vars(left) | term_vars(right)}
+    for index, target in enumerate(targets):
+        name = f"u{index}"
+        while name in used:
+            name += "'"
+        used.add(name)
+        fresh = V(name, _sort_name(target, engine))
+        left = _subst_term(left, target, fresh)
+        right = _subst_term(right, target, fresh)
+    return left, right
+
+
+def _maximal(terms: Sequence[Term]) -> list[Term]:
+    out: list[Term] = []
+    for term in sorted(set(terms), key=lambda t: -len(str(t))):
+        if not any(_term_contains(other, term) for other in out):
+            out.append(term)
+    return out
+
+
+def _ripple_candidates(goal: StuckGoal, engine: Engine) -> list[Tuple[Term, Term]]:
+    """Lemmas that would let an IH apply.
+
+    For a step goal ``O = S`` and IH ``l = r`` where ``r`` occurs in ``S``,
+    conjecture ``O = S[r := l]`` (proving it lets the IH rewrite back), then
+    generalize the parts of ``l`` shared by both sides. For ``rev(rev(xs))``
+    this proposes ``rev(append(u, cons(h, nil))) = cons(h, rev(u))``.
+    """
+
+    eq_goal = goal_equality(goal.clause.goal)
+    if eq_goal is None:
+        return []
+    out: list[Tuple[Term, Term]] = []
+    for ih in goal.clause.ihs:
+        if ih.conditions:
+            continue
+        for directed in (ih, ih.flipped()):
+            back = Rule(directed.rhs, directed.lhs, rigid=directed.rigid)
+            for other, side in (eq_goal, eq_goal[::-1]):
+                for sub in _subterms(side):
+                    subst = match_rule(back, sub)
+                    if subst is None:
+                        continue
+                    replacement = apply_subst(directed.lhs, subst)
+                    if any(v.name.startswith("⋆") for v in term_vars(replacement)):
+                        continue
+                    rippled = _subst_term(side, sub, replacement)
+                    shared = [
+                        t
+                        for t in _subterms(replacement)[1:]
+                        if isinstance(t, Fun)
+                        and not _is_constructor_app(t, engine)
+                        and term_vars(t)
+                        and _term_contains(other, t)
+                    ]
+                    targets = _maximal(shared)
+                    if targets:
+                        out.append(_generalize_terms(other, rippled, targets, engine))
+                    break
+    return out
+
+
+def _common_subterm_candidates(goal: StuckGoal, engine: Engine) -> list[Tuple[Term, Term]]:
+    """Generalize maximal non-constructor subterms shared by both sides."""
+
+    eq_goal = goal_equality(goal.clause.goal)
+    if eq_goal is None:
+        return []
+    left, right = eq_goal
+    left_subs = {
+        t
+        for t in _subterms(left)[1:]
+        if isinstance(t, Fun) and not _is_constructor_app(t, engine) and term_vars(t)
+    }
+    shared = [t for t in _subterms(right)[1:] if t in left_subs]
+    targets = _maximal(shared)
+    if not targets:
+        return []
+    return [_generalize_terms(left, right, targets, engine)]
+
+
+def suggest_lemmas(
+    stuck: Sequence[StuckGoal], engine: Engine, limit: int = 3
+) -> list[Clause]:
+    """Lemma conjectures that might unblock ``stuck`` goals.
+
+    Candidates come from rippling the induction hypothesis and from
+    generalizing shared subterms; each is simplified and tested on small
+    instances, and refuted ones are dropped.
+    """
+
+    out: list[Clause] = []
+    seen: set[Term] = set()
+    base = engine.derive()
+    for goal in _dedupe_stuck(stuck):
+        if not goal.clause.ihs:
+            continue
+        candidates = _ripple_candidates(goal, engine) + _common_subterm_candidates(goal, engine)
+        for left, right in candidates:
+            try:
+                left_nf = base.normalize(left)
+                right_nf = base.normalize(right)
+            except (NormalizationDiverged, RecursionError):
+                continue
+            if left_nf == right_nf:
+                continue
+            clause = Clause((), App("eq", left, right))
+            key = App("eq", left_nf, right_nf)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                _validate_clause_sorts(clause, engine, "suggestion")
+            except ValueError:
+                continue
+            if _safe_counterexample(clause, engine) is not None:
+                continue
+            out.append(clause)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def rule_from_theorem(
+    thm: K.Theorem,
+    config: "EngineConfig",
+    orientation: str = "auto",
+    name: Optional[str] = None,
+) -> Rule:
+    """A rewrite rule from a theorem ``H |- l = r`` (plain ``H`` become
+    conditions). ``orientation`` is ``"auto"`` (by the term order),
+    ``"lhs_to_rhs"``, ``"rhs_to_lhs"``, or ``"none"`` (as stated, no order
+    check)."""
+
+    from .certify import TheoremProof
+    from .rewrite import _decreases
+
+    if any(not h.is_plain for h in thm.hyps):
+        raise ValueError("A theorem with schematic hypotheses is not a rewrite rule.")
+    lhs, rhs = thm.lhs, thm.rhs
+    conditions = tuple((h.concl.lhs, h.concl.rhs) for h in sorted(thm.hyps, key=str))
+    if orientation == "auto":
+        if _decreases(config, lhs, rhs):
+            flip = False
+        elif _decreases(config, rhs, lhs):
+            flip = True
+        else:
+            raise ValueError(_orientation_hint(config, lhs, rhs))
+    elif orientation == "lhs_to_rhs":
+        if not _decreases(config, lhs, rhs):
+            raise ValueError("Requested orientation lhs_to_rhs is not decreasing.")
+        flip = False
+    elif orientation == "rhs_to_lhs":
+        if not _decreases(config, rhs, lhs):
+            raise ValueError("Requested orientation rhs_to_lhs is not decreasing.")
+        flip = True
+    elif orientation == "none":
+        flip = False
+    else:
+        raise ValueError(f"Unknown orientation: {orientation}")
+    if flip:
+        lhs, rhs = rhs, lhs
+    return Rule(
+        lhs,
+        rhs,
+        conditions,
+        skip_decrease_check=orientation == "none" or bool(conditions),
+        name=name,
+        proof=TheoremProof(thm, flip),
+    )
+
+
+def _orientation_hint(config: "EngineConfig", lhs: Term, rhs: Term) -> str:
+    from .rewrite import RuleError, check_rule_decreasing
+
+    text = (
+        f"Lemma {lhs} = {rhs} cannot be oriented into a decreasing rewrite rule "
+        "(neither side is greater in the term order)."
+    )
+    try:
+        check_rule_decreasing(Rule(lhs, rhs), config)
+    except RuleError as exc:
+        hint = str(exc).split("would never fire.", 1)[-1].strip()
+        if hint.startswith("Give"):
+            return f"{text} To use it left to right: {hint}"
+    return f"{text} Register it with rewrite=False, or orientation='none' for manual use."
+
+
+def _speculate(
+    clause: Clause,
+    engine: Engine,
+    suggestions: Sequence[Clause],
+    speculate: int,
+    settings: dict[str, object],
+) -> Optional[ProofResult]:
+    """Prove suggested lemmas, then retry ``clause`` with them as rules."""
+
+    from .rewrite import make_engine
+
+    for suggestion in suggestions:
+        lemma = prove(
+            suggestion,
+            engine,
+            depth=int(settings["depth"]),  # type: ignore[call-overload]
+            auto_induction=True,
+            speculate=speculate - 1,
+        )
+        if not lemma or lemma.theorem is None:
+            continue
+        try:
+            rule = rule_from_theorem(lemma.theorem, engine.config, name="speculated")
+        except ValueError:
+            continue
+        extended = make_engine(
+            rules=engine.rules + list(lemma_rules(lemma)) + [rule],
+            config=engine.config,
+            fuel=engine.fuel,
+            ground_cache={},
+            schemes=engine.schemes,
+            sort_signatures=engine.sort_signatures,
+            sort_arities=engine.sort_arities,
+            bridge=engine.bridge,
+            validate_rules=False,
+        )
+        extended.theory = engine.theory
+        retry = prove(clause, extended, speculate=speculate - 1, **settings)  # type: ignore[arg-type]
+        if retry:
+            return replace(retry, lemmas=lemma.lemmas + (lemma.theorem,) + retry.lemmas)
+    return None
+
+
+def lemma_rules(result: ProofResult) -> Tuple[Rule, ...]:
+    """Rules for the speculated lemmas a proof relied on."""
+
+    from .rewrite import default_engine_config
+
+    out = []
+    for thm in result.lemmas:
+        try:
+            out.append(rule_from_theorem(thm, default_engine_config(), name="speculated"))
+        except ValueError:
+            continue
+    return tuple(out)
+
+
+def render_failure(result: ProofResult, max_goals: int = 3) -> str:
+    """Explain a failed proof: reason, counterexample, stuck goals, and
+    lemma suggestions."""
+
+    if result.ok:
+        return f"Proved: {result.theorem}"
+    lines = [f"Proof failed: {result.reason}"]
+    if result.counterexample is not None:
+        lines.append(f"Counterexample: {result.counterexample}")
+        lines.append(f"  (the goal evaluates to {result.counterexample.goal_value})")
+    for index, goal in enumerate(result.stuck[:max_goals]):
+        lines.append(f"Stuck goal {index + 1}: {goal.reason}")
+        lines.append(_indent(_format_clause(goal.clause), "  "))
+        for note in goal.notes:
+            lines.append(f"  - {note}")
+        if goal.blocking is not None:
+            lines.append(f"  - stuck at: {goal.blocking}")
+    if len(result.stuck) > max_goals:
+        lines.append(f"(and {len(result.stuck) - max_goals} more stuck goals)")
+    if result.suggestions:
+        lines.append("Lemmas that might help (not refuted by testing):")
+        for clause in result.suggestions:
+            lines.append(f"  {_format_goal(clause.goal)}")
+        lines.append("Prove one and register it as a rewrite rule, or pass speculate=1.")
+    return "\n".join(lines)
+
+
+def _indent(text: str, prefix: str) -> str:
+    return "\n".join(prefix + line for line in text.splitlines())
+
+
+def _format_goal(goal: Term) -> str:
+    eq_goal = goal_equality(goal)
+    if eq_goal is not None:
+        return f"{eq_goal[0]} = {eq_goal[1]}"
+    return str(goal)
+
+
+def _format_clause(clause: Clause) -> str:
+    lines = []
+    for index, (left, right) in enumerate(clause.assumptions):
+        lines.append(f"H{index}: {left} = {right}")
+    for index, (left, right) in enumerate(clause.disequalities):
+        lines.append(f"D{index}: {left} != {right}")
+    for index, ih in enumerate(clause.ihs):
+        cond = ""
+        if ih.conditions:
+            cond = " if " + ", ".join(f"{l} = {r}" for l, r in ih.conditions)
+        lines.append(f"{ih.name or f'IH.{index}'}: {ih.lhs} = {ih.rhs}{cond}")
+    lines.append(f"|- {_format_goal(clause.goal)}")
+    return "\n".join(lines)

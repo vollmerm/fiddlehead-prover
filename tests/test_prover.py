@@ -1265,14 +1265,15 @@ def test_lpo_decrease_non_ac_symbol() -> None:
     )
     assert str(normalize(f(S(Const("0"))), engine_dec)) == "f(0)"
 
+    # A rule that can never fire is rejected up front, not skipped silently.
     non_dec_rule = Rule(f(x), f(S(x)))
-    engine_non_dec = make_engine(
-        rules=[non_dec_rule],
-        config=config,
-        ground_cache={},
-        sort_signatures=shared_signatures,
-    )
-    assert str(normalize(f(Const("0")), engine_non_dec)) == "f(0)"
+    with pytest.raises(RuleError, match="does not decrease"):
+        make_engine(
+            rules=[non_dec_rule],
+            config=config,
+            ground_cache={},
+            sort_signatures=shared_signatures,
+        )
 
 
 def test_lpo_decrease_skipped_for_ac_symbols() -> None:

@@ -41,6 +41,9 @@ def default_sort_signatures() -> Dict[str, SortSignature]:
         "not": SortSignature((TypeConst("Bool"),), TypeConst("Bool")),
         "and": SortSignature((TypeConst("Bool"), TypeConst("Bool")), TypeConst("Bool")),
         "or": SortSignature((TypeConst("Bool"), TypeConst("Bool")), TypeConst("Bool")),
+        "implies": SortSignature(
+            (TypeConst("Bool"), TypeConst("Bool")), TypeConst("Bool")
+        ),
         "S": SortSignature((TypeConst("Nat"),), TypeConst("Nat")),
         "eq": SortSignature((a, a), TypeConst("Bool")),
         "neq": SortSignature((a, a), TypeConst("Bool")),

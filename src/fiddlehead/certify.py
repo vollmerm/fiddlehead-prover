@@ -259,6 +259,16 @@ def new_logic_env() -> K.LogicEnv:
     nat = TypeConst("Nat")
     logic.declare_datatype("Nat", [("0", ()), ("S", (nat,))])
     logic.define("1", SortSignature((), nat), [(Fun("1", ()), Fun("S", (Fun("0", ()),)))])
+    bool_t = TypeConst("Bool")
+    b = Var("b", "Bool")
+    logic.define(
+        "implies",
+        SortSignature((bool_t, bool_t), bool_t),
+        [
+            (Fun("implies", (TRUE, b)), b),
+            (Fun("implies", (FALSE, b)), TRUE),
+        ],
+    )
     return logic
 
 
@@ -432,6 +442,44 @@ class KernelBridge:
             return self.refl(Fun("eq", (a, b)))
         return Pf(Fun("eq", (a, b)), Fun("eq", (b, a)), lambda: eq_comm_thm(self.logic, a, b))
 
+    def distinct(self, left: Term, right: Term) -> Optional[Pf]:
+        """``eq(C(..), D(..)) = false`` for distinct constructors ``C``, ``D``."""
+
+        if not (isinstance(left, Fun) and isinstance(right, Fun)):
+            return None
+        constructors = self.logic.constructors
+        dt = constructors.get(left.symbol)
+        if dt is None or left.symbol == right.symbol or constructors.get(right.symbol) is not dt:
+            return None
+
+        def build() -> K.Theorem:
+            absurd = K.explode(K.assume(self.logic, Eqn(left, right)), Eqn(TRUE, FALSE))
+            return K.eq_false(absurd, left, right)
+
+        return Pf(Fun("eq", (left, right)), FALSE, build)
+
+    def injective_eq(self, left: Term, right: Term) -> Optional[Pf]:
+        """``eq(C(..a..), C(..b..)) = eq(a, b)`` when the arguments differ in
+        exactly one position."""
+
+        if not (
+            isinstance(left, Fun)
+            and isinstance(right, Fun)
+            and left.symbol == right.symbol
+            and left.symbol in self.logic.constructors
+        ):
+            return None
+        diffs = [i for i, (a, b) in enumerate(zip(left.args, right.args)) if a != b]
+        if len(diffs) != 1:
+            return None
+        index = diffs[0]
+        target = Fun("eq", (left.args[index], right.args[index]))
+        return Pf(
+            Fun("eq", (left, right)),
+            target,
+            lambda: injective_eq_thm(self.logic, left, right, index),
+        )
+
     def definition(self, symbol: str, index: int, subst: Mapping[Var, Term]) -> Pf:
         thm = self.logic.definition_theorems(symbol)[index]
         lhs = apply_subst(thm.lhs, dict(subst))
@@ -544,6 +592,28 @@ def eq_comm_thm(logic: K.LogicEnv, a: Term, b: Term) -> K.Theorem:
     ba_false = K.eq_false(contradiction, b, a)
     case_f = K.trans(hyp_f, K.sym(ba_false))
     return K.bool_cases(eq_ab, case_t, case_f)
+
+
+def injective_eq_thm(logic: K.LogicEnv, left: Fun, right: Fun, index: int) -> K.Theorem:
+    """``|- eq(C(..a..), C(..b..)) = eq(a, b)`` (arguments equal except at
+    ``index``), by case analysis on ``eq(a, b)``."""
+
+    a, b = left.args[index], right.args[index]
+    whole = Fun("eq", (left, right))
+    part = Fun("eq", (a, b))
+    # eq(a, b) = true: then C(..a..) = C(..b..).
+    part_true = K.assume(logic, Eqn(part, TRUE))
+    ab = K.eq_elim(part_true)
+    args = [ab if i == index else K.refl(logic, arg) for i, arg in enumerate(left.args)]
+    whole_true = K.eq_true(K.cong(logic, left.symbol, args))
+    case_t = K.trans(whole_true, K.sym(part_true))
+    # eq(a, b) = false: C(..a..) = C(..b..) would give a = b, contradiction.
+    part_false = K.assume(logic, Eqn(part, FALSE))
+    from_whole = K.eq_true(K.injective(K.assume(logic, Eqn(left, right)), index))
+    absurd = K.trans(K.sym(from_whole), part_false)
+    whole_false = K.eq_false(absurd, left, right)
+    case_f = K.trans(whole_false, K.sym(part_false))
+    return K.bool_cases(part, case_t, case_f)
 
 
 def _bool_vars(logic: K.LogicEnv, eqn: Eqn) -> list[Var]:

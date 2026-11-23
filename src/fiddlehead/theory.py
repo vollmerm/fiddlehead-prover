@@ -27,7 +27,9 @@ from .rewrite import (
     SortSignature,
     TypeConst,
     TypeVar,
+    InductionConstructor,
     _decreases,
+    check_rule_decreasing,
     get_induction_scheme,
     int_induction_scheme,
     list_induction_scheme,
@@ -42,6 +44,7 @@ from .proof import (
     Clause,
     goal_equality,
     prove,
+    rule_from_theorem,
 )
 from .rule_classes import (
     RuleClass,
@@ -630,6 +633,150 @@ def tree_theory(name: str = "core.tree", version: str = "1.0.0") -> Theory:
     )
 
 
+def datatype_scheme(dt: DatatypeDecl) -> InductionScheme:
+    """The engine induction scheme (used for choosing variables) of a datatype."""
+
+    return InductionScheme(
+        name=dt.name.lower(),
+        sort=dt.name,
+        base_terms=tuple(Fun(sym, ()) for sym, args in dt.constructors if not args),
+        constructors=tuple(
+            InductionConstructor(
+                sym,
+                len(args),
+                tuple(i for i, a in enumerate(args) if isinstance(a, TypeConst) and a.name == dt.name),
+            )
+            for sym, args in dt.constructors
+            if args
+        ),
+    )
+
+
+def _type(value: object, self_name: str = "", self_type: Optional[TypeTerm] = None) -> TypeTerm:
+    """A type from a ``TypeTerm`` or a sort name (the datatype's own name
+    stands for the datatype applied to its parameters)."""
+
+    if isinstance(value, str) and value == self_name and self_type is not None:
+        return self_type
+    if isinstance(value, str):
+        return TypeConst(value)
+    if isinstance(value, TypeTerm):
+        return value
+    raise ValueError(f"Not a type: {value!r}")
+
+
+def _signature(value: object) -> SortSignature:
+    """A signature from a ``SortSignature`` or ``(args, result)``."""
+
+    if isinstance(value, SortSignature):
+        return value
+    if not (isinstance(value, tuple) and len(value) == 2):
+        raise ValueError(f"Not a signature: {value!r}")
+    arg_sorts: Sequence[object] = value[0]
+    return SortSignature(tuple(_type(a) for a in arg_sorts), _type(value[1]))
+
+
+def make_datatype(
+    name: str, constructors: Sequence[Tuple[str, Sequence[object]]], params: Sequence[TypeVar] = ()
+) -> DatatypeDecl:
+    """A :class:`DatatypeDecl`; argument types may be sort names, and the
+    datatype's own name means the datatype applied to its parameters."""
+
+    self_type = TypeConst(name, tuple(params))
+    return DatatypeDecl(
+        name,
+        tuple((sym, tuple(_type(a, name, self_type) for a in args)) for sym, args in constructors),
+        tuple(params),
+    )
+
+
+class TheoryBuilder:
+    """Build a :class:`Theory` declaration by declaration.
+
+    ::
+
+        tb = TheoryBuilder("my.lists", depends_on=("core.nat",))
+        tb.define("rev", ("List", "List"), [(rev(nil), nil), ...])
+        tb.lemma("rev-rev", Clause((), eq(rev(rev(xs)), xs)), var=xs)
+        install_theory(engine, tb.build())
+
+    Datatypes get an induction scheme automatically; definitions get a
+    precedence above the symbols they use (unless given explicitly).
+    """
+
+    def __init__(self, name: str, version: str = "0.0.1", depends_on: Sequence[str] = ()) -> None:
+        self.name = name
+        self.version = version
+        self.depends_on = tuple(depends_on)
+        self._datatypes: list[DatatypeDecl] = []
+        self._definitions: list[DefinitionDecl] = []
+        self._signatures: Dict[str, SortSignature] = {}
+        self._rules: list[Rule] = []
+        self._lemmas: list[LemmaDecl] = []
+        self._schemes: list[InductionScheme] = []
+        self._precedence: Dict[str, int] = {}
+
+    def datatype(
+        self,
+        name: str,
+        constructors: Sequence[Tuple[str, Sequence[object]]],
+        params: Sequence[TypeVar] = (),
+    ) -> "TheoryBuilder":
+        decl = make_datatype(name, constructors, params)
+        self._datatypes.append(decl)
+        self._schemes.append(datatype_scheme(decl))
+        return self
+
+    def function(self, name: str, signature: object) -> "TheoryBuilder":
+        """An uninterpreted function symbol."""
+
+        self._signatures[name] = _signature(signature)
+        return self
+
+    def define(
+        self,
+        name: str,
+        signature: object,
+        equations: Sequence[Tuple[Term, ...]],
+        axiomatic: bool = False,
+        precedence: Optional[int] = None,
+    ) -> "TheoryBuilder":
+        named = tuple(
+            (eqn[0], eqn[1], str(eqn[2]) if len(eqn) > 2 else f"{name}.{i}")
+            for i, eqn in enumerate(equations)
+        )
+        self._definitions.append(DefinitionDecl(name, _signature(signature), named, axiomatic))
+        if precedence is not None:
+            self._precedence[name] = precedence
+        return self
+
+    def rule(self, rule: Rule) -> "TheoryBuilder":
+        """An asserted rule (a tracked axiom unless derivable)."""
+
+        self._rules.append(rule)
+        return self
+
+    def lemma(
+        self, name: str, clause: Clause, var: Optional[Var] = None, rewrite: bool = True
+    ) -> "TheoryBuilder":
+        self._lemmas.append(LemmaDecl(name, clause, var, rewrite))
+        return self
+
+    def build(self) -> Theory:
+        return Theory(
+            name=self.name,
+            version=self.version,
+            depends_on=self.depends_on,
+            sort_signatures=dict(self._signatures),
+            datatypes=tuple(self._datatypes),
+            definitions=tuple(self._definitions),
+            rules=tuple(self._rules),
+            lemmas=tuple(self._lemmas),
+            schemes=tuple(self._schemes),
+            precedence=dict(self._precedence),
+        )
+
+
 def theory_from_module(module: ModuleType) -> Theory:
     """Load ``THEORY`` from a Python module object."""
 
@@ -813,6 +960,9 @@ def _install_engine_side(engine: Engine, theory: Theory) -> None:
     for symbol in sorted(signatures):
         register_sort_signature(engine, symbol, signatures[symbol])
     engine.config.precedence.update(theory.precedence)
+    for dt in theory.datatypes:
+        for symbol, args in dt.constructors:
+            engine.config.precedence.setdefault(symbol, 1 if args else 0)
     for scheme in sorted(theory.schemes, key=lambda item: item.name):
         register_induction_scheme(engine, scheme)
     for definition in theory.definitions:
@@ -1145,23 +1295,8 @@ class TheoremEnvironment:
         lemma = self.lemmas.get(lemma_name)
         if lemma is None:
             raise ValueError(f"Unknown lemma: {lemma_name}")
-        thm = lemma.theorem
-        if any(not h.is_plain for h in thm.hyps):
-            raise ValueError(f"Lemma {lemma_name} has schematic hypotheses.")
-        lhs, rhs = thm.lhs, thm.rhs
-        conditions = tuple(
-            (h.concl.lhs, h.concl.rhs) for h in sorted(thm.hyps, key=str)
-        )
-        flip = _orientation_flips(self.engine.config, lhs, rhs, orientation)
-        if flip:
-            lhs, rhs = rhs, lhs
-        return Rule(
-            lhs,
-            rhs,
-            conditions,
-            skip_decrease_check=orientation == "none" or bool(conditions),
-            name=f"lemma.{lemma_name}",
-            proof=TheoremProof(thm, flip),
+        return rule_from_theorem(
+            lemma.theorem, self.engine.config, orientation, name=f"lemma.{lemma_name}"
         )
 
     def register_lemma_rewrite(
@@ -1207,6 +1342,9 @@ class TheoremEnvironment:
 
         _validate_rule_sorts(rule, self.engine, label)
         final_name = name or self._auto_rule_name(rule, scope, label)
+        classes = normalize_rule_classes(rule_classes, default=(rewrite_rule_class(),))
+        if has_rule_class(classes, RuleClass.REWRITE):
+            check_rule_decreasing(rule, self.engine.config, final_name)
         if rule.name is None:
             rule = replace(rule, name=final_name, proof=rule.proof)
         self.named_rules[final_name] = NamedRuleInfo(
@@ -1408,26 +1546,6 @@ def _symbols(term: Term) -> set[str]:
             out.add(current.symbol)
             stack.extend(current.args)
     return out
-
-
-def _orientation_flips(config: EngineConfig, lhs: Term, rhs: Term, orientation: str) -> bool:
-    if orientation == "auto":
-        if _decreases(config, lhs, rhs):
-            return False
-        if _decreases(config, rhs, lhs):
-            return True
-        raise ValueError("Lemma cannot be oriented into a decreasing rewrite rule.")
-    if orientation == "lhs_to_rhs":
-        if not _decreases(config, lhs, rhs):
-            raise ValueError("Requested orientation lhs_to_rhs is not decreasing.")
-        return False
-    if orientation == "rhs_to_lhs":
-        if not _decreases(config, rhs, lhs):
-            raise ValueError("Requested orientation rhs_to_lhs is not decreasing.")
-        return True
-    if orientation == "none":
-        return False
-    raise ValueError(f"Unknown orientation: {orientation}")
 
 
 def register_int_lemmas(

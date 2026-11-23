@@ -62,6 +62,16 @@ The ordering does not prove termination in any formal sense. It keeps the
 rewrite system disciplined enough that normalization makes progress instead of
 wandering.
 
+An unconditional rule that does not decrease would never fire, so
+registering one raises `RuleError` with the fix, for example
+`Give dbl a higher precedence than S: engine.config.precedence['dbl'] = 3`.
+Definitions get a precedence above every symbol their equations use, so they
+always decrease. A rule marked `skip_decrease_check=True` is trusted to
+terminate; if it loops, normalization raises `NormalizationDiverged` naming
+the rules that fired most. In proof search that fails the branch, and the
+message becomes the result's `reason`. Rules meant only for manual use (such
+as unfolding a `while` loop) can be registered with `rule_classes=()`.
+
 ## 4. Equality closure in context
 
 Goals are proved under a `Context` that can contain equalities and
@@ -146,7 +156,8 @@ deliberate sharing. Nothing depends on hidden module-global state.
 4. AC-normalize where the engine marks a symbol associative or commutative
 5. canonicalize again after the subterms have changed
 6. simplify `eq(...)` and `neq(...)` directly from contextual equality or
-   disequality information when possible
+   disequality information when possible, and from constructors:
+   `eq(S(x), 0)` is `false` and `eq(S(x), S(y))` is `eq(x, y)`
 7. try indexed engine rewrite rules
 8. try contextual schematic rewrites from `rewrite_equalities`
 9. repeat until fixpoint or until the fuel bound runs out
@@ -165,14 +176,19 @@ A proof goal is a `Clause(assumptions, goal, disequalities)`. The prover runs
 a waterfall over that clause:
 
 1. simplify the goal under its local assumptions
-2. prune branches whose local equalities contradict their local disequalities
-3. check whether the result is `true`
+2. check whether the result is `true`
+3. close branches whose assumptions are contradictory (an assumption equating
+   distinct constructors, or a disequality whose sides are equal); they hold
+   vacuously
 4. split `if(...)` terms into branches
-5. add local facts from active forward-chaining rules
-6. try goal-level transformations such as fertilization
-7. if induction is available, try destructor elimination, generalization, and
+5. decompose connectives: `implies(a, b)` assumes `a` and proves `b`,
+   `and(a, b)` proves both, `or(a, b)` assumes `a` is false and proves `b`,
+   and `not(a)` proves `a = false`
+6. add local facts from active forward-chaining rules
+7. try goal-level transformations such as fertilization
+8. if induction is available, try destructor elimination, generalization, and
    then induction
-8. recurse with depth control on the resulting obligations
+9. recurse with depth control on the resulting obligations
 
 Branching follows two rules:
 
@@ -180,9 +196,29 @@ Branching follows two rules:
   else-branch
 - a general boolean `if(c, t, e)` adds `c = true` or `c = false`
 
-Pruning happens right after simplification: if a branch-local disequality is
-already contradicted by the branch's equalities, the branch is a dead end and
-the search stops there instead of spending more effort on it.
+Goals can be written as text with `parse("x = 0 ==> add(x, y) = y", engine)`
+(see the public API guide); `==>`, `/\`, `\/` and `~` build the connectives.
+
+### 7.1 When a proof fails
+
+A failed `ProofResult` explains itself (`render_failure(result)` prints it):
+
+- `counterexample`: small ground instances are evaluated
+  (`find_counterexample`); if one satisfies the assumptions and falsifies the
+  goal, the goal is false and `reason` says so (`xs = cons(0, nil)`).
+- `stuck`: the goals where the search stopped, with why, which induction
+  hypotheses did not match, and the subterm it got stuck on.
+- `suggestions`: lemma conjectures for stuck induction steps, tested for
+  counterexamples. They come from *rippling* (for a step goal `O = S` and IH
+  `l = r` with `r` in `S`, conjecture `O = S[r := l]` and generalize the
+  shared parts of `l`) and from generalizing subterms shared by both sides.
+  For `rev(rev(xs)) = xs` this suggests
+  `rev(append(u0, cons(h, nil))) = cons(h, rev(u0))`.
+
+`prove(..., speculate=1)` proves suggested lemmas and retries with them as
+rewrite rules (bounded ACL2-style speculation); the lemmas used are in
+`result.lemmas`. The final theorem is still checked by the kernel, so
+speculation cannot prove anything false.
 
 ## 8. Induction
 
@@ -294,8 +330,14 @@ means a bug in untrusted code, that branch fails. Set
 `ProofSession` is the interactive layer for working with clause goals from
 Python. It provides:
 
-- core tactics: `simp`, `split`, `induct`, `induct_many`, `rewrite`, `exact`,
-  `apply_lemma`, and `qed`
+- core tactics: `simp`, `split` (on `if`, or a connective), `intro` (for
+  `implies`), `induct` (with `arbitrary=[...]` to generalize variables in the
+  IH), `induct_many`, `cases(term)` (one goal per constructor or Boolean
+  value), `have(name, statement)` (prove a fact first, then use it as rule
+  `name`), `apply(lemma)` (backward: replace the goal by the lemma's
+  hypotheses), `rewrite_*`, `exact`, `apply_lemma`, `undo`, and `qed`
+- `show()` prints the current goal with numbered hypotheses; a failing tactic
+  lists the rules that match the goal
 - theorem-environment hooks: `register_lemma(...)`,
   `register_definition(...)`, `register_recursive_definition(...)`,
   `register_lemma_rewrite(...)`, `activate_scope(...)`, and

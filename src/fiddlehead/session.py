@@ -12,7 +12,7 @@ from typing import Callable, Dict, Optional, Sequence, Tuple
 
 from .certify import HypProof
 from .logic import kernel as K
-from .logic.formula import Eqn, Hyp
+from .logic.formula import Eqn, Hyp, _vars_in_order
 from .rewrite import (
     Engine,
     InductionScheme,
@@ -26,8 +26,14 @@ from .proof import (
     Clause,
     Combine,
     _select_induction_scheme,
+    _abstraction_back,
+    _format_clause as format_clause_text,
+    _ih_rule,
+    _sort_name,
+    _subterms,
     check_clause_theorem,
     clause_solved,
+    decompose_clause,
     exact_step,
     induction_step,
     rewrite_step,
@@ -40,7 +46,7 @@ from .proof import (
 )
 from .rule_classes import RuleClass
 from .select_induction import choose_induction_var
-from .syntax import Term, Var, true
+from .syntax import App, Fun, Term, V, Var, false, match, true
 from .theory import (
     Lemma,
     RuleSource,
@@ -64,6 +70,15 @@ class _Node:
         return self.theorem is None and self.combine is None
 
 
+def _clause_vars(clause: Clause) -> set[Var]:
+    from .rewrite import term_vars
+
+    out = set(term_vars(clause.goal))
+    for left, right in clause.assumptions + clause.disequalities:
+        out |= term_vars(left) | term_vars(right)
+    return out
+
+
 class ProofSession:
     """Stateful, tactic-style wrapper around proof goals and traces."""
 
@@ -76,6 +91,7 @@ class ProofSession:
         self._root = _Node(clause)
         self._open: list[_Node] = [self._root]
         self.theorem: Optional[K.Theorem] = None
+        self._history: list[tuple[list[_Node], _Node, list[_Node], Optional[Combine], Optional[K.Theorem]]] = []
         self.theory = get_theorem_environment(engine)
         self.trace = ProofTrace()
         self._trace_root = _new_node("session", clause, note="interactive")
@@ -166,10 +182,39 @@ class ProofSession:
                     f"{tactic} failed: {error}",
                     self._format_clause(),
                     f"available IHs: {self._available_ihs()}",
-                    f"named rules: {self._available_named_rules()}",
+                    f"rules that match the goal: {self._applicable_rules()}",
                 ]
             )
         )
+
+    def applicable_rules(self) -> Dict[str, Rule]:
+        """Named rules and hypotheses whose left-hand side matches a subterm
+        of the current goal."""
+
+        goal = self.current_goal()
+        if goal is None:
+            return {}
+        from .rewrite import match_rule
+
+        candidates: Dict[str, Rule] = dict(self._ih_rules)
+        candidates.update(
+            {name: entry.rule for name, entry in self.theory.named_rules.items()}
+        )
+        subterms = _subterms(goal.goal)
+        return {
+            name: rule
+            for name, rule in candidates.items()
+            if any(match_rule(rule, sub) is not None for sub in subterms)
+        }
+
+    def _applicable_rules(self) -> str:
+        names = list(self.applicable_rules())
+        if not names:
+            return "<none>"
+        preview = ", ".join(names[:10])
+        if len(names) > 10:
+            preview += ", ..."
+        return preview
 
     def _record(
         self,
@@ -198,10 +243,29 @@ class ProofSession:
             return None
         return self._open[0].clause
 
+    def _checkpoint(self) -> None:
+        node = self._open[0]
+        self._history.append(
+            (list(self._open), node, list(node.children), node.combine, node.theorem)
+        )
+
+    def undo(self) -> None:
+        """Undo the last tactic that changed the goals."""
+
+        if not self._history:
+            raise ValueError("Nothing to undo.")
+        open_nodes, node, children, combine, theorem = self._history.pop()
+        node.children, node.combine, node.theorem = children, combine, theorem
+        self._open = open_nodes
+        self.theorem = None
+        self._record("session-undo", node.clause)
+        self._sync_ih_rules()
+
     def _replace_current(self, new_goals: list[Clause], combine: Combine) -> None:
         """Replace the current goal by ``new_goals``; ``combine`` builds its
         theorem from theirs."""
 
+        self._checkpoint()
         node = self._open[0]
         node.children = [_Node(goal) for goal in new_goals]
         node.combine = combine
@@ -212,8 +276,10 @@ class ProofSession:
         self._replace_current([new_goal], lambda thms: back(thms[0]))
 
     def _close_current(self, theorem: K.Theorem) -> None:
+        checked = check_clause_theorem(self._open[0].clause, theorem)
+        self._checkpoint()
         node = self._open[0]
-        node.theorem = check_clause_theorem(node.clause, theorem)
+        node.theorem = checked
         self._open = self._open[1:]
         self._sync_ih_rules()
 
@@ -235,7 +301,7 @@ class ProofSession:
         rules: Dict[str, Rule] = {}
         counter = 0
         for ih in clause.ihs:
-            if ih.name is not None and ih.name.startswith("lemma."):
+            if ih.name is not None and not ih.name.startswith("IH."):
                 rules[ih.name] = ih
                 continue
             rules[f"IH.{counter}"] = ih
@@ -334,6 +400,13 @@ class ProofSession:
         original = self.goals[0]
         try:
             branches = split_clause(original)
+            combine: Optional[Combine] = None
+            if len(branches) > 1:
+                combine = split_combine(original, self.engine)
+            else:
+                decomposed = decompose_clause(original, self.engine)
+                if decomposed is not None:
+                    branches, combine = decomposed
         except ValueError as exc:
             raise self._tactic_error("split", exc) from exc
         kids = [
@@ -343,17 +416,210 @@ class ProofSession:
         self._record(
             "session-split", original, note=f"branches={len(branches)}", children=kids
         )
-        if len(branches) == 1:
+        if combine is None:
             return
-        self._replace_current(branches, split_combine(original, self.engine))
+        self._replace_current(branches, combine)
+
+    def intro(self) -> None:
+        """For a goal ``implies(a, b)``: assume ``a`` and prove ``b``."""
+
+        if not self._open:
+            raise ValueError("No goals left.")
+        original = self.goals[0]
+        goal = original.goal
+        if not (isinstance(goal, Fun) and goal.symbol == "implies"):
+            raise self._tactic_error("intro", ValueError("The goal is not an implication."))
+        decomposed = decompose_clause(original, self.engine)
+        assert decomposed is not None
+        branches, combine = decomposed
+        self._record("session-intro", original, children=[_new_node("goal", branches[0])])
+        self._replace_current(branches, combine)
+
+    def cases(self, term: Term) -> None:
+        """Case analysis on ``term`` (a datatype value or a Boolean): one goal
+        per constructor, each assuming ``C(args) = term``."""
+
+        if not self._open:
+            raise ValueError("No goals left.")
+        original = self.goals[0]
+        try:
+            if isinstance(term, Var):
+                abstracted, back = original, None
+                var = term
+            else:
+                used = {v.name for v in _clause_vars(original)}
+                name = "c"
+                while name in used:
+                    name += "'"
+                var = V(name, _sort_name(term, self.engine))
+                abstracted = replace(
+                    original, assumptions=original.assumptions + ((var, term),)
+                )
+                back = _abstraction_back(original, abstracted, self.engine)
+            result = induction_step(abstracted, var, self.engine)
+            if result is None:
+                raise ValueError(f"{term} is not of a datatype.")
+            branches, combine, _ = result
+            ih_names = {ih.name for b in branches for ih in b.ihs} - {
+                ih.name for ih in original.ihs
+            }
+            # Case analysis is induction without using the hypotheses.
+            branches = [
+                replace(b, ihs=tuple(ih for ih in b.ihs if ih.name not in ih_names))
+                for b in branches
+            ]
+        except ValueError as exc:
+            raise self._tactic_error("cases", exc) from exc
+        kids = [_new_node("cases-branch", b, note=f"index={i}") for i, b in enumerate(branches)]
+        self._record("session-cases", original, note=str(term), children=kids)
+        if back is None:
+            self._replace_current(branches, combine)
+        else:
+            finish = back
+            self._replace_current(branches, lambda thms: finish(combine(thms)))
+
+    def have(self, name: str, statement: object) -> None:
+        """Prove an intermediate fact first, then use it on the current goal.
+
+        ``statement`` is a :class:`Clause` or clause text. Its variables that
+        occur in the current goal mean the same values; the others are
+        universally quantified. The fact is proved in the current context
+        (new goal first) and then available as rule ``name``.
+        """
+
+        if not self._open:
+            raise ValueError("No goals left.")
+        from .parse import parse_clause
+
+        original = self.goals[0]
+        fixed = _clause_vars(original)
+        if isinstance(statement, str):
+            statement = parse_clause(statement, self.engine, vars={v.name: v for v in fixed})
+        if not isinstance(statement, Clause):
+            raise ValueError("have() needs a Clause or clause text.")
+        _validate_clause_sorts(statement, self.engine, f"have {name}")
+        premises = [Eqn(l, r) for l, r in statement.assumptions] + [
+            Eqn(App("eq", l, r), false) for l, r in statement.disequalities
+        ]
+        concl = Eqn(statement.goal, true)
+        bound = _clause_vars(statement) - fixed
+        hyp = Hyp.make(concl, premises, bound)
+        order = [
+            v
+            for v in _vars_in_order([concl.lhs, concl.rhs] + [t for p in premises for t in p.terms()])
+            if v in bound
+        ]
+        rule = replace(_ih_rule(hyp, 0), name=name)
+        subgoal = Clause(
+            original.assumptions + statement.assumptions,
+            statement.goal,
+            original.disequalities + statement.disequalities,
+            original.ihs,
+        )
+        main = replace(original, ihs=original.ihs + (rule,))
+
+        def combine(thms: Sequence[K.Theorem]) -> K.Theorem:
+            fact, result = thms
+            if hyp in result.hyps:
+                result = K.cut(result, hyp, fact, order)
+            return result
+
+        self._record(
+            "session-have",
+            original,
+            note=name,
+            children=[_new_node("goal", subgoal), _new_node("goal", main)],
+        )
+        self._replace_current([subgoal, main], combine)
+
+    def apply(self, name: str) -> None:
+        """Backward reasoning with lemma ``name`` (``H |- l = r``): match its
+        conclusion with the goal ``eq(l', r')`` (either way round) and replace
+        the goal by its hypotheses, instantiated."""
+
+        if not self._open:
+            raise ValueError("No goals left.")
+        original = self.goals[0]
+        lemma = self.theory.lemmas.get(name)
+        if lemma is None:
+            raise self._tactic_error("apply", ValueError(f"Unknown lemma: {name}"))
+        thm = lemma.theorem
+        goal = original.goal
+        targets: list[Tuple[Term, Term, bool]] = []
+        if isinstance(goal, Fun) and goal.symbol == "eq":
+            targets = [(goal.args[0], goal.args[1], False), (goal.args[1], goal.args[0], True)]
+        found = None
+        for left, right, flip in targets:
+            subst = match(thm.lhs, left)
+            if subst is not None:
+                subst = match(thm.rhs, right, subst)
+            if subst is not None:
+                found = (subst, flip, True)
+                break
+        if found is None and thm.rhs == true:
+            subst = match(thm.lhs, goal)
+            if subst is not None:
+                found = (subst, False, False)
+        if found is None:
+            raise self._tactic_error(
+                "apply", ValueError(f"The conclusion of {name} ({thm.concl}) does not match the goal.")
+            )
+        subst, flip, wrap = found
+        hyps = sorted(thm.hyps, key=str)
+        if any(not h.is_plain for h in hyps):
+            raise self._tactic_error("apply", ValueError(f"{name} has schematic hypotheses."))
+        instances = [h.concl.subst(subst) for h in hyps]
+        unbound = {v for h in hyps for v in h.concl.vars()} - set(subst)
+        if unbound:
+            names = ", ".join(sorted(v.name for v in unbound))
+            raise self._tactic_error(
+                "apply", ValueError(f"Cannot determine {names} from the goal.")
+            )
+        subgoals = [replace(original, goal=App("eq", e.lhs, e.rhs)) for e in instances]
+
+        def combine(thms: Sequence[K.Theorem]) -> K.Theorem:
+            result = K.inst(thm, subst)
+            for instance, sub in zip(instances, thms):
+                plain = Hyp.plain(instance)
+                if plain in result.hyps:
+                    result = K.cut(result, plain, K.eq_elim(sub))
+            if flip:
+                result = K.sym(result)
+            return K.eq_true(result) if wrap else result
+
+        self._record(
+            "session-apply",
+            original,
+            note=name,
+            children=[_new_node("goal", g) for g in subgoals],
+        )
+        if subgoals:
+            self._replace_current(subgoals, combine)
+        else:
+            self._close_current(combine([]))
+
+    def show(self) -> str:
+        """The current goal with numbered hypotheses, and how many remain."""
+
+        if not self._open:
+            return "No goals left."
+        header = f"Goal 1 of {len(self._open)}:"
+        return header + "\n" + "\n".join(
+            "  " + line for line in format_clause_text(self._open[0].clause).splitlines()
+        )
 
     def induct(
         self,
         var: Var,
         scheme: Optional[InductionScheme] = None,
         scheme_name: Optional[str] = None,
+        arbitrary: Sequence[Var] = (),
     ) -> None:
-        """Apply induction to the current goal for a chosen variable/scheme."""
+        """Apply induction to the current goal for a chosen variable/scheme.
+
+        ``arbitrary`` lists variables to generalize in the induction
+        hypothesis (variables occurring only in the goal always are).
+        """
 
         if not self._open:
             raise ValueError("No goals left.")
@@ -362,7 +628,7 @@ class ProofSession:
             chosen = _select_induction_scheme(
                 self.engine, var, scheme=scheme, scheme_name=scheme_name
             )
-            branches, combine = self._induction(original, var)
+            branches, combine = self._induction(original, var, arbitrary)
         except ValueError as exc:
             raise self._tactic_error("induct", exc) from exc
         kids = [
@@ -425,6 +691,7 @@ class ProofSession:
         ]
         note = ", ".join(f"{name}:{scheme_name}" for name, scheme_name in plan)
         self._record("session-induct-many", original, note=note, children=kids)
+        self._checkpoint()
         current = self._open[0]
         current.children = root.children
         current.combine = root.combine
@@ -462,8 +729,10 @@ class ProofSession:
         )
         self._replace_current(branches, combine)
 
-    def _induction(self, clause: Clause, var: Var) -> Tuple[list[Clause], Combine]:
-        result = induction_step(clause, var, self.engine)
+    def _induction(
+        self, clause: Clause, var: Var, arbitrary: Sequence[Var] = ()
+    ) -> Tuple[list[Clause], Combine]:
+        result = induction_step(clause, var, self.engine, arbitrary)
         if result is None:
             raise ValueError(f"Induction on {var.name} does not apply to this goal.")
         branches, combine, _ = result
@@ -507,7 +776,7 @@ class ProofSession:
             raise ValueError(
                 f"Unknown named rule: {name}\n"
                 f"available IHs: {self._available_ihs()}\n"
-                f"named rules: {self._available_named_rules()}"
+                f"rules that match the goal: {self._applicable_rules()}"
             )
 
         rule, source = entry
@@ -592,7 +861,7 @@ class ProofSession:
             raise ValueError(
                 f"Unknown named rule: {name}\n"
                 f"available IHs: {self._available_ihs()}\n"
-                f"named rules: {self._available_named_rules()}"
+                f"rules that match the goal: {self._applicable_rules()}"
             )
 
         rule, source = entry
@@ -648,7 +917,7 @@ class ProofSession:
             raise ValueError(
                 f"Unknown named rule: {name}\n"
                 f"available IHs: {self._available_ihs()}\n"
-                f"named rules: {self._available_named_rules()}"
+                f"rules that match the goal: {self._applicable_rules()}"
             )
 
         rule, source = entry

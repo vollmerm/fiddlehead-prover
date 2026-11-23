@@ -187,6 +187,10 @@ def builtin_rules() -> list[Rule]:
         Rule(App("or", x, true), true),
         Rule(App("or", x, false), x),
         Rule(App("or", x, x), x),
+        Rule(App("implies", true, x), x),
+        Rule(App("implies", false, x), true),
+        Rule(App("implies", x, true), true),
+        Rule(App("implies", x, x), true),
     ]
 
 
@@ -243,6 +247,7 @@ def default_engine_config() -> EngineConfig:
             "not": 2,
             "and": 2,
             "or": 2,
+            "implies": 2,
             "S": 2,
             "if": 1,
             "eq": 1,
@@ -294,6 +299,69 @@ def _decreases(config: EngineConfig, before: Term, after: Term) -> bool:
     return _lpo_greater(config, before, after)
 
 
+class RuleError(ValueError):
+    """A rewrite rule that can never fire (or is otherwise unusable)."""
+
+
+class NormalizationDiverged(RuntimeError):
+    """Normalization did not reach a normal form: some rules probably loop."""
+
+
+def _symbols_of(term: Term) -> set[str]:
+    out: set[str] = set()
+    stack = [term]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Fun):
+            out.add(current.symbol)
+            stack.extend(current.args)
+    return out
+
+
+def check_rule_decreasing(rule: "Rule", config: EngineConfig, where: str = "") -> None:
+    """Reject an unconditional rule that does not decrease in the term order.
+
+    Such a rule would be skipped at every use (the engine only applies
+    decreasing unconditional rules), so registering it is almost certainly a
+    mistake. The error says how to fix it.
+    """
+
+    if rule.conditions or rule.skip_decrease_check or rule.rigid:
+        return
+    rhs = rule.rhs
+    if _decreases(config, rule.lhs, rhs) or _decreases(
+        config, rule.lhs, _ac_normalize(config, rhs)
+    ):
+        return
+    label = f"{where}: " if where else ""
+    text = f"{label}rule {rule.lhs} -> {rule.rhs} does not decrease in the term order, so it would never fire."
+    extra = term_vars(rhs) - term_vars(rule.lhs)
+    if isinstance(rule.lhs, Var):
+        raise RuleError(f"{text} Its left-hand side is a variable.")
+    if extra:
+        names = ", ".join(sorted(v.name for v in extra))
+        raise RuleError(f"{text} Its right-hand side has variables not on the left: {names}.")
+    assert isinstance(rule.lhs, Fun)
+    head = rule.lhs.symbol
+    others = sorted(_symbols_of(rhs) - {head})
+    needed = max((_prec(config, s) for s in others), default=0) + 1
+    trial = EngineConfig(
+        precedence={**config.precedence, head: max(needed, _prec(config, head))},
+        assoc=config.assoc,
+        comm=config.comm,
+    )
+    if _decreases(trial, rule.lhs, rhs):
+        raise RuleError(
+            f"{text} Give {head} a higher precedence than {', '.join(others)}: "
+            f"engine.config.precedence[{head!r}] = {trial.precedence[head]}."
+        )
+    raise RuleError(
+        f"{text} Raising the precedence of {head} does not help (is a recursive "
+        "call on a smaller argument?). Reorient the rule, or pass "
+        "skip_decrease_check=True if you know it terminates."
+    )
+
+
 def _term_key(term: Term) -> tuple[object, ...]:
     match term:
         case Fun(symbol, args):
@@ -341,6 +409,8 @@ class EqClasses:
             self._dirty = True
 
     def _register(self, term: Term) -> None:
+        if term in self.parent:
+            return  # its subterms were registered with it
         self._ensure(term)
         match term:
             case Fun(_, args):
@@ -462,6 +532,10 @@ class EqClasses:
         return pf_trans(proof, pf_sym(back))
 
     def canonical_pf(self, term: Term) -> Tuple[Term, Pf]:
+        if not self.edge:
+            # Nothing merged yet: every term is its own representative.
+            self._register(term)
+            return term, self.bridge.refl(term)
         self._register(term)
         self.close_congruence()
         match term:
@@ -726,6 +800,9 @@ class Engine:
         if self.validate_rules:
             for index, rule in enumerate(self.rules):
                 _validate_rule_sorts(rule, self, f"rule[{index}]")
+                check_rule_decreasing(rule, self.config, rule.name or f"rule[{index}]")
+        self._fired: list[Rule] = []
+        self._normalize_depth = 0
 
     @property
     def logic(self) -> "LogicEnv":
@@ -887,6 +964,7 @@ class Engine:
                 return None
         if self.trace is not None:
             self.trace.add(term, new_term, rule)
+        self._fired.append(rule)
         return new_term, proof
 
     def rewrite_term(self, term: Term) -> Tuple[Term, Pf]:
@@ -924,6 +1002,12 @@ class Engine:
                 diseq = self._disequal(left, right)
                 if diseq is not None:
                     return done(false, diseq)
+                distinct = bridge.distinct(left, right)
+                if distinct is not None:
+                    return done(false, distinct)
+                injected = bridge.injective_eq(left, right)
+                if injected is not None:
+                    return done(injected.rhs, injected)
             case Fun("neq", (left, right)):
                 to_not = bridge.definition("neq", 0, {Var("x"): left, Var("y"): right})
                 if eq_classes.are_equal(left, right):
@@ -953,8 +1037,40 @@ class Engine:
         return done(term, bridge.refl(term))
 
     def normalize_pf(self, term: Term) -> Tuple[Term, Pf]:
-        """Normalize ``term``; also return a lazy proof of ``term = result``."""
+        """Normalize ``term``; also return a lazy proof of ``term = result``.
 
+        Raises :class:`NormalizationDiverged` when no normal form is reached
+        within ``fuel`` rewrite rounds (or the recursion gets too deep).
+        """
+
+        if self._normalize_depth == 0:
+            self._fired = []
+        self._normalize_depth += 1
+        try:
+            return self._normalize_pf(term)
+        except RecursionError:
+            if self._normalize_depth > 1:
+                raise
+            raise NormalizationDiverged(self._divergence_message(term, "recursed too deeply"))
+        finally:
+            self._normalize_depth -= 1
+
+    def _divergence_message(self, term: Term, what: str) -> str:
+        counts: Dict[str, int] = {}
+        for rule in self._fired[-2000:]:
+            label = rule.name or f"{rule.lhs} -> {rule.rhs}"
+            counts[label] = counts.get(label, 0) + 1
+        busiest = sorted(counts.items(), key=lambda item: -item[1])[:4]
+        rules = ", ".join(f"{name} ({n}x)" for name, n in busiest) or "<none>"
+        shown = str(term)
+        if len(shown) > 120:
+            shown = shown[:117] + "..."
+        return (
+            f"Normalizing {shown} {what}. Most-used rules: {rules}. One of them "
+            "probably loops; check its orientation (or skip_decrease_check)."
+        )
+
+    def _normalize_pf(self, term: Term) -> Tuple[Term, Pf]:
         original = term
         original_is_ground = is_ground(original)
         context_free = self.ctx.is_empty()
@@ -983,6 +1099,12 @@ class Engine:
                 break
             proof = pf_trans(proof, step)
             term = rewritten
+        else:
+            raise NormalizationDiverged(
+                self._divergence_message(
+                    original, f"did not reach a normal form in {self.fuel} rounds"
+                )
+            )
 
         if context_free and original_is_ground:
             self.ground_cache[original] = term
@@ -1088,6 +1210,7 @@ class Engine:
     def reset_rules(self, rules: list[Rule]) -> None:
         for index, rule in enumerate(rules):
             _validate_rule_sorts(rule, self, f"rule[{index}]")
+            check_rule_decreasing(rule, self.config, rule.name or f"rule[{index}]")
         self.rules = list(rules)
         self.index = RuleIndex(self.rules)
         self.memo = {}
@@ -1115,6 +1238,8 @@ def make_engine(
     installed_theories: Optional[Dict[str, str]] = None,
     bridge: Optional[KernelBridge] = None,
     validate_rules: bool = True,
+    signatures: Optional[Dict[str, SortSignature]] = None,
+    precedence: Optional[Dict[str, int]] = None,
 ) -> Engine:
     """Construct an ``Engine``.
 
@@ -1129,7 +1254,9 @@ def make_engine(
         default_engine_config()
         if config is None
         else EngineConfig(
-            precedence=dict(config.precedence),
+            # Builtin symbols keep their default ranks unless overridden, so
+            # the builtin rules stay decreasing under a custom config.
+            precedence={**default_engine_config().precedence, **config.precedence},
             assoc=set(config.assoc),
             comm=set(config.comm),
         )
@@ -1137,6 +1264,10 @@ def make_engine(
     sigs = (
         default_sort_signatures() if sort_signatures is None else dict(sort_signatures)
     )
+    # Extra signatures/precedences are in place before ``rules`` are checked,
+    # so rules can mention symbols declared here.
+    sigs.update(signatures or {})
+    cfg.precedence.update(precedence or {})
     return Engine(
         rules=list(rules),
         ctx=ctx,
@@ -1210,6 +1341,9 @@ __all__ = [
     "match",
     "apply_subst",
     "Rule",
+    "RuleError",
+    "NormalizationDiverged",
+    "check_rule_decreasing",
     "Context",
     "EngineConfig",
     "Engine",

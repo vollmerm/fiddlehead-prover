@@ -42,6 +42,8 @@ from .rewrite import (
     Context,
     Engine,
     EngineConfig,
+    NormalizationDiverged,
+    RuleError,
     Fun,
     InductionConstructor,
     InductionScheme,
@@ -70,10 +72,16 @@ from .rewrite import (
     register_sort_signature,
     tree_induction_scheme,
 )
+from .declare import ProofFailed, declare_datatype, declare_function, define, lemma
 from .logic import KernelError, LogicEnv, Theorem
+from .parse import ParseError, parse, parse_clause, parse_term
+from .testing import Counterexample, find_counterexample
 from .proof import (
     Clause,
     ProofResult,
+    StuckGoal,
+    render_failure,
+    suggest_lemmas,
     clause_sequent,
     clause_solved,
     fertilize_clause,
@@ -103,6 +111,7 @@ from .syntax import (
     false,
     fn,
     if_,
+    implies,
     length,
     match,
     mul,
@@ -122,6 +131,7 @@ from .trace import (
     render_waterfall_trace,
 )
 from .theory import (
+    TheoryBuilder,
     DatatypeDecl,
     DefinitionDecl,
     Lemma,
@@ -161,6 +171,7 @@ __all__ = [
     "not_",
     "and_",
     "or_",
+    "implies",
     "S",
     "zero",
     "add",
@@ -171,6 +182,8 @@ __all__ = [
     "length",
     # rules and clauses
     "Rule",
+    "RuleError",
+    "NormalizationDiverged",
     "Clause",
     # engine
     "Engine",
@@ -180,6 +193,21 @@ __all__ = [
     "normalize",
     "prove",
     "ProofResult",
+    "render_failure",
+    "StuckGoal",
+    "suggest_lemmas",
+    "find_counterexample",
+    "Counterexample",
+    # declarations and parsing
+    "declare_datatype",
+    "declare_function",
+    "define",
+    "lemma",
+    "ProofFailed",
+    "parse",
+    "parse_clause",
+    "parse_term",
+    "ParseError",
     "Theorem",
     "LogicEnv",
     "KernelError",
@@ -203,6 +231,7 @@ __all__ = [
     "get_induction_scheme_for_sort",
     # theories
     "Theory",
+    "TheoryBuilder",
     "Lemma",
     "LemmaDecl",
     "DatatypeDecl",

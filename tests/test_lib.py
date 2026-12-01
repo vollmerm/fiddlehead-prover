@@ -202,13 +202,13 @@ def test_semantics_by_induction_on_fuel(engine):
     assert prove(goal, engine, var=n).theorem.axioms == frozenset()
 
     session = ProofSession(goal, engine)
-    session.induct(n)
+    session.induct("n", names=["k"])
     session.simp()  # base case: halts(0, ...) = false contradicts the assumption
     assert len(session.goals) == 1
     session.simp()
-    session.cases(V("n_S_0", "Nat"))
-    session.simp()
-    session.simp()
+    session.cases("k", names=["m"])
+    session.auto()
+    session.auto()
     assert session.qed()
     assert session.theorem.axioms == frozenset()
 

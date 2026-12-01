@@ -43,18 +43,18 @@ def main() -> None:
     ])
 
     print("=== A false conjecture ===")
-    result = prove(parse("rev(xs) = xs", engine), engine, auto_induction=True)
+    result = prove(parse("rev(xs) = xs", engine), engine)
     print(render_failure(result).splitlines()[0])
     assert result.counterexample is not None
 
     print("\n=== A stuck proof ===")
-    result = prove(parse("rev(rev(xs)) = xs", engine), engine, auto_induction=True)
+    result = prove(parse("rev(rev(xs)) = xs", engine), engine)
     assert not result
     print(render_failure(result))
     assert result.suggestions
 
     print("\n=== Speculation proves the suggested lemma and finishes ===")
-    result = prove(parse("rev(rev(xs)) = xs", engine), engine, auto_induction=True, speculate=1)
+    result = prove(parse("rev(rev(xs)) = xs", engine), engine, speculate=1)
     assert result
     print(result.theorem, "using", [str(lem) for lem in result.lemmas])
     assert result.theorem.axioms == frozenset()

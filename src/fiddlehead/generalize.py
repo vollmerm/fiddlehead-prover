@@ -9,7 +9,7 @@ variables to strengthen induction hypotheses.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Dict, Optional, Set, Tuple
 
 from .rewrite import Engine, InductionScheme, is_ground
 from .syntax import Fun, Term, V, Var, _VAR_NAME_SORT, apply_subst, contains_var
@@ -66,8 +66,12 @@ def generalize_clause(
     term_to_var: Dict[Term, Var] = {}
     var_to_term: Dict[Var, Term] = {}
 
+    from .proof import clause_vars
+
+    avoid = {v.name for v in clause_vars(clause)}
     for term in rigid_terms:
-        fresh = _fresh_var_for_term(term, engine)
+        fresh = _fresh_var_for_term(term, engine, avoid)
+        avoid.add(fresh.name)
         term_to_var[term] = fresh
         var_to_term[fresh] = term
 
@@ -101,8 +105,10 @@ def generalize_clause(
     return (generalized_clause, gen_map)
 
 
-def _fresh_var_for_term(term: Term, engine: Engine) -> Var:
-    """Create a fresh variable to replace a term during generalization."""
+def _fresh_var_for_term(term: Term, engine: Engine, avoid: AbstractSet[str] = frozenset()) -> Var:
+    """Create a fresh variable to replace a term during generalization. The
+    name avoids ``avoid`` (the clause's variable names) as well as names in
+    use elsewhere; the caller adds it to ``avoid`` if it is reused."""
     from .syntax import V
 
     sort = _infer_term_sort_unsafe(term, engine)
@@ -110,7 +116,7 @@ def _fresh_var_for_term(term: Term, engine: Engine) -> Var:
     base_name = "g"
     while True:
         name = f"{base_name}_{counter}"
-        if not _name_used(name, engine):
+        if name not in avoid and not _name_used(name, engine):
             return V(name, sort)
         counter += 1
 

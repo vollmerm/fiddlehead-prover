@@ -1,14 +1,20 @@
-from __future__ import annotations
-
 """Interactive proof sessions (tactics) producing kernel theorems.
 
 Each tactic replaces the current goal by subgoals and records how to build
 the goal's theorem from theirs. When every goal is closed, :meth:`qed`
 assembles the kernel :class:`~fiddlehead.logic.Theorem` (``theorem``).
+
+A tactic that fails, or that leaves the goal unchanged, raises
+:class:`TacticError` and leaves the session as it was. Tactics are also
+values (see :mod:`fiddlehead.tactics`) that :meth:`ProofSession.run` applies,
+with combinators such as ``then`` and ``try_`` for chaining them.
 """
 
+from __future__ import annotations
+
+import functools
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, TypeVar, Union
 
 from .certify import HypProof
 from .logic import kernel as K
@@ -26,17 +32,20 @@ from .proof import (
     Clause,
     Combine,
     _select_induction_scheme,
-    _abstraction_back,
     _contradiction,
     _format_clause as format_clause_text,
     _ih_rule,
-    _sort_name,
     _subterms,
+    case_analysis,
     check_clause_theorem,
+    clause_vars,
     clause_solved,
     decompose_clause,
     exact_step,
     induction_step,
+    prove,
+    render_failure,
+    rename_case_variables,
     rewrite_step,
     simplify_clause_with_stages,
     simplify_clause_pf,
@@ -47,7 +56,7 @@ from .proof import (
 )
 from .rule_classes import RuleClass
 from .select_induction import choose_induction_var
-from .syntax import App, Fun, Term, V, Var, false, match, true
+from .syntax import App, Fun, Term, Var, false, match, true
 from .theory import (
     Lemma,
     RuleSource,
@@ -55,6 +64,41 @@ from .theory import (
 )
 from .trace import ProofNode, ProofTrace, _new_node
 from .validation import _validate_clause_sorts
+
+
+class TacticError(ValueError):
+    """A tactic failed or made no progress; the session is unchanged."""
+
+    def __init__(self, tactic: str, message: str) -> None:
+        super().__init__(f"{tactic} failed: {message}")
+        self.tactic = tactic
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _tactic(name: str) -> Callable[[_F], _F]:
+    """Mark a session method as a tactic: it needs an open goal, and errors
+    it raises name the tactic."""
+
+    def wrap(method: _F) -> _F:
+        @functools.wraps(method)
+        def run(self: "ProofSession", *args: Any, **kwargs: Any) -> Any:
+            if not self._open:
+                raise TacticError(name, "No goals left.")
+            outer, self._active = self._active, name
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._active = outer
+
+        return run  # type: ignore[return-value]
+
+    return wrap
+
+
+VarRef = Union[Var, str]
+CaseNames = Union[Sequence[str], Dict[str, Sequence[str]]]
 
 
 @dataclass
@@ -69,6 +113,17 @@ class _Node:
     @property
     def is_open(self) -> bool:
         return self.theorem is None and self.combine is None
+
+
+@dataclass
+class _Checkpoint:
+    """Session state to restore on undo or rollback."""
+
+    open: list[_Node]
+    node: Optional[_Node]
+    children: list[_Node]
+    combine: Optional[Combine]
+    theorem: Optional[K.Theorem]
 
 
 def _clause_vars(clause: Clause) -> set[Var]:
@@ -92,7 +147,11 @@ class ProofSession:
         self._root = _Node(clause)
         self._open: list[_Node] = [self._root]
         self.theorem: Optional[K.Theorem] = None
-        self._history: list[tuple[list[_Node], _Node, list[_Node], Optional[Combine], Optional[K.Theorem]]] = []
+        # Undo history: one group of checkpoints per tactic (a compound
+        # tactic run by ``run`` is a single group).
+        self._history: list[list[_Checkpoint]] = []
+        self._group: Optional[list[_Checkpoint]] = None
+        self._active: Optional[str] = None
         self.theory = get_theorem_environment(engine)
         self.trace = ProofTrace()
         self._trace_root = _new_node("session", clause, note="interactive")
@@ -174,19 +233,35 @@ class ProofSession:
             preview += ", ..."
         return preview
 
-    def _tactic_error(self, tactic: str, error: Exception) -> ValueError:
+    def _tactic_error(self, tactic: str, error: Exception) -> TacticError:
         """Attach the active goal and useful rewrite context to an error."""
 
-        return ValueError(
+        if isinstance(error, TacticError):
+            return error
+        return TacticError(
+            tactic,
             "\n".join(
                 [
-                    f"{tactic} failed: {error}",
+                    str(error),
                     self._format_clause(),
                     f"available IHs: {self._available_ihs()}",
                     f"rules that match the goal: {self._applicable_rules()}",
                 ]
-            )
+            ),
         )
+
+    def _var(self, ref: VarRef) -> Var:
+        """A variable of the current goal, given as a ``Var`` or by name."""
+
+        if isinstance(ref, Var):
+            return ref
+        goal = self.current_goal()
+        found = [v for v in clause_vars(goal)] if goal is not None else []
+        for var in found:
+            if var.name == ref:
+                return var
+        names = ", ".join(sorted(v.name for v in found)) or "<none>"
+        raise TacticError(self._active or "tactic", f"no variable {ref!r} in the goal (variables: {names})")
 
     def applicable_rules(self) -> Dict[str, Rule]:
         """Named rules and hypotheses whose left-hand side matches a subterm
@@ -245,27 +320,83 @@ class ProofSession:
         return self._open[0].clause
 
     def _checkpoint(self) -> None:
-        node = self._open[0]
-        self._history.append(
-            (list(self._open), node, list(node.children), node.combine, node.theorem)
+        node = self._open[0] if self._open else None
+        point = _Checkpoint(
+            list(self._open),
+            node,
+            list(node.children) if node else [],
+            node.combine if node else None,
+            node.theorem if node else None,
         )
+        if self._group is not None:
+            self._group.append(point)
+        else:
+            self._history.append([point])
+
+    def _restore(self, group: list["_Checkpoint"]) -> None:
+        for point in reversed(group):
+            if point.node is not None:
+                point.node.children = point.children
+                point.node.combine = point.combine
+                point.node.theorem = point.theorem
+            self._open = point.open
+        self.theorem = None
+        self._sync_ih_rules()
 
     def undo(self) -> None:
-        """Undo the last tactic that changed the goals."""
+        """Undo the last tactic that changed the goals (a whole :meth:`run`
+        counts as one)."""
 
         if not self._history:
-            raise ValueError("Nothing to undo.")
-        open_nodes, node, children, combine, theorem = self._history.pop()
-        node.children, node.combine, node.theorem = children, combine, theorem
-        self._open = open_nodes
-        self.theorem = None
-        self._record("session-undo", node.clause)
+            raise TacticError("undo", "Nothing to undo.")
+        group = self._history.pop()
+        self._restore(group)
+        self._record("session-undo", self.current_goal() or Clause((), true, ()))
+
+    def run(self, *tactics: Callable[["ProofSession"], None]) -> None:
+        """Apply tactics (see :mod:`fiddlehead.tactics`) in order, as one
+        step: if any fails, the session is left as it was, and :meth:`undo`
+        reverts them together."""
+
+        outer = self._group
+        group: list[_Checkpoint] = []
+        self._group = group
+        self._checkpoint()  # restores the goal order a combinator may change
+        try:
+            for tactic in tactics:
+                tactic(self)
+        except BaseException:
+            self._group = outer
+            self._restore(group)
+            raise
+        self._group = outer
+        if outer is None:
+            self._history.append(group)
+        else:
+            outer.extend(group)
+
+    def _is_open(self, node: "_Node") -> bool:
+        return any(n is node for n in self._open)
+
+    def _focus(self, node: "_Node") -> None:
+        """Make the open goal ``node`` the current one."""
+
+        self._open = [node] + [n for n in self._open if n is not node]
         self._sync_ih_rules()
+
+    def _apply_here(self, tactic: Callable[["ProofSession"], None]) -> list["_Node"]:
+        """Apply ``tactic`` to the current goal; the open goals it produced."""
+
+        others = {id(n) for n in self._open[1:]}
+        tactic(self)
+        return [n for n in self._open if id(n) not in others]
 
     def _replace_current(self, new_goals: list[Clause], combine: Combine) -> None:
         """Replace the current goal by ``new_goals``; ``combine`` builds its
         theorem from theirs."""
 
+        if len(new_goals) == 1 and new_goals[0] == self._open[0].clause:
+            raise TacticError(self._active or "tactic", "the goal is unchanged")
         self._checkpoint()
         node = self._open[0]
         node.children = [_Node(goal) for goal in new_goals]
@@ -328,6 +459,7 @@ class ProofSession:
             return ()
         return goal.assumptions
 
+    @_tactic("keep_assumptions")
     def keep_assumptions(self, indices: list[int], keep_ihs: bool = True) -> None:
         """Retain only selected assumptions on the current goal.
 
@@ -336,9 +468,7 @@ class ProofSession:
         lemmas.
         """
 
-        goal = self.current_goal()
-        if goal is None:
-            raise ValueError("No goals left.")
+        goal = self.goals[0]
         assumptions = list(goal.assumptions)
         chosen: list[Tuple[Term, Term]] = []
         for index in indices:
@@ -359,11 +489,10 @@ class ProofSession:
         # Fewer hypotheses: the subgoal's theorem proves the goal as is.
         self._step(next_goal, lambda thm: thm)
 
+    @_tactic("simp")
     def simp(self) -> None:
         """Simplify the current goal and discharge it if it becomes solved."""
 
-        if not self._open:
-            raise ValueError("No goals left.")
         original = self.goals[0]
         try:
             simplified, stage_data = simplify_clause_with_stages(
@@ -395,11 +524,10 @@ class ProofSession:
         )
         self._step(simplified, back)
 
+    @_tactic("split")
     def split(self) -> None:
         """Split the current goal into branch subgoals."""
 
-        if not self._open:
-            raise ValueError("No goals left.")
         original = self.goals[0]
         try:
             branches = split_clause(original)
@@ -412,6 +540,8 @@ class ProofSession:
                     branches, combine = decomposed
         except ValueError as exc:
             raise self._tactic_error("split", exc) from exc
+        if combine is None:
+            raise TacticError("split", "the goal has no if-expression or connective to split.")
         kids = [
             _new_node("session-branch", branch, note=f"index={index}")
             for index, branch in enumerate(branches)
@@ -419,15 +549,12 @@ class ProofSession:
         self._record(
             "session-split", original, note=f"branches={len(branches)}", children=kids
         )
-        if combine is None:
-            return
         self._replace_current(branches, combine)
 
+    @_tactic("intro")
     def intro(self) -> None:
         """For a goal ``implies(a, b)``: assume ``a`` and prove ``b``."""
 
-        if not self._open:
-            raise ValueError("No goals left.")
         original = self.goals[0]
         goal = original.goal
         if not (isinstance(goal, Fun) and goal.symbol == "implies"):
@@ -438,49 +565,36 @@ class ProofSession:
         self._record("session-intro", original, children=[_new_node("goal", branches[0])])
         self._replace_current(branches, combine)
 
-    def cases(self, term: Term) -> None:
-        """Case analysis on ``term`` (a datatype value or a Boolean): one goal
-        per constructor, each assuming ``C(args) = term``."""
+    @_tactic("cases")
+    def cases(self, target: "VarRef | Term", names: Optional[CaseNames] = None) -> None:
+        """Case analysis on a variable (``Var`` or name) or a term, one goal
+        per constructor.
 
-        if not self._open:
-            raise ValueError("No goals left.")
+        For a variable ``x`` each goal has ``x`` replaced by ``C(args)``
+        everywhere, induction hypotheses included. For a term ``t`` each goal
+        assumes ``C(args) = t``. ``names`` names the new variables: a list
+        (across constructors, in order) or a mapping from constructor name to
+        argument names, e.g. ``cases("n", names=["k"])``.
+        """
+
         original = self.goals[0]
+        term: Term = self._var(target) if isinstance(target, (str, Var)) else target
         try:
-            if isinstance(term, Var):
-                abstracted, back = original, None
-                var = term
-            else:
-                used = {v.name for v in _clause_vars(original)}
-                name = "c"
-                while name in used:
-                    name += "'"
-                var = V(name, _sort_name(term, self.engine))
-                abstracted = replace(
-                    original, assumptions=original.assumptions + ((var, term),)
-                )
-                back = _abstraction_back(original, abstracted, self.engine)
-            result = induction_step(abstracted, var, self.engine)
+            result = case_analysis(original, term, self.engine)
             if result is None:
                 raise ValueError(f"{term} is not of a datatype.")
-            branches, combine, _ = result
-            ih_names = {ih.name for b in branches for ih in b.ihs} - {
-                ih.name for ih in original.ihs
-            }
-            # Case analysis is induction without using the hypotheses.
-            branches = [
-                replace(b, ihs=tuple(ih for ih in b.ihs if ih.name not in ih_names))
-                for b in branches
-            ]
+            branches, combine, constructors = result
+            if names is not None:
+                branches, combine = rename_case_variables(
+                    original, branches, combine, constructors, names
+                )
         except ValueError as exc:
             raise self._tactic_error("cases", exc) from exc
         kids = [_new_node("cases-branch", b, note=f"index={i}") for i, b in enumerate(branches)]
         self._record("session-cases", original, note=str(term), children=kids)
-        if back is None:
-            self._replace_current(branches, combine)
-        else:
-            finish = back
-            self._replace_current(branches, lambda thms: finish(combine(thms)))
+        self._replace_current(branches, combine)
 
+    @_tactic("have")
     def have(self, name: str, statement: object) -> None:
         """Prove an intermediate fact first, then use it on the current goal.
 
@@ -490,8 +604,6 @@ class ProofSession:
         (new goal first) and then available as rule ``name``.
         """
 
-        if not self._open:
-            raise ValueError("No goals left.")
         from .parse import parse_clause
 
         original = self.goals[0]
@@ -535,13 +647,12 @@ class ProofSession:
         )
         self._replace_current([subgoal, main], combine)
 
+    @_tactic("apply")
     def apply(self, name: str) -> None:
         """Backward reasoning with lemma ``name`` (``H |- l = r``): match its
         conclusion with the goal ``eq(l', r')`` (either way round) and replace
         the goal by its hypotheses, instantiated."""
 
-        if not self._open:
-            raise ValueError("No goals left.")
         original = self.goals[0]
         lemma = self.theory.lemmas.get(name)
         if lemma is None:
@@ -611,28 +722,34 @@ class ProofSession:
             "  " + line for line in format_clause_text(self._open[0].clause).splitlines()
         )
 
+    @_tactic("induct")
     def induct(
         self,
-        var: Var,
+        var: VarRef,
         scheme: Optional[InductionScheme] = None,
         scheme_name: Optional[str] = None,
-        arbitrary: Sequence[Var] = (),
+        arbitrary: Sequence[VarRef] = (),
+        names: Optional[CaseNames] = None,
     ) -> None:
         """Apply induction to the current goal for a chosen variable/scheme.
 
+        ``var`` is a ``Var`` or the name of a variable of the goal.
         ``arbitrary`` lists variables to generalize in the induction
         hypothesis (all variables of the goal and its assumptions already
-        are, except those of other induction hypotheses).
+        are, except those of other induction hypotheses). ``names`` names
+        the new variables, as for :meth:`cases`: ``induct("n", names=["k"])``
+        gives the cases ``0`` and ``S(k)``.
         """
 
-        if not self._open:
-            raise ValueError("No goals left.")
         original = self.goals[0]
+        var = self._var(var)
         try:
             chosen = _select_induction_scheme(
                 self.engine, var, scheme=scheme, scheme_name=scheme_name
             )
-            branches, combine = self._induction(original, var, arbitrary)
+            branches, combine = self._induction(
+                original, var, [self._var(v) for v in arbitrary], names
+            )
         except ValueError as exc:
             raise self._tactic_error("induct", exc) from exc
         kids = [
@@ -647,6 +764,7 @@ class ProofSession:
         )
         self._replace_current(branches, combine)
 
+    @_tactic("induct_many")
     def induct_many(
         self,
         vars: list[Var],
@@ -655,8 +773,6 @@ class ProofSession:
     ) -> None:
         """Apply induction sequentially over multiple variables."""
 
-        if not self._open:
-            raise ValueError("No goals left.")
         if not vars:
             raise ValueError("induct_many requires at least one variable.")
         if schemes is not None and len(schemes) != len(vars):
@@ -702,7 +818,8 @@ class ProofSession:
         self._open = pending + self._open[1:]
         self._sync_ih_rules()
 
-    def auto_induct(self) -> None:
+    @_tactic("auto_induct")
+    def auto_induct(self, names: Optional[CaseNames] = None) -> None:
         """Apply induction with automatic variable selection.
 
         The variable is chosen using heuristics (recursive call analysis,
@@ -712,13 +829,11 @@ class ProofSession:
         Raises:
             ValueError: If no suitable induction variable can be found.
         """
-        if not self._open:
-            raise ValueError("No goals left.")
         original = self.goals[0]
         try:
             auto_var = choose_induction_var(original, self.engine)
             scheme = _select_induction_scheme(self.engine, auto_var)
-            branches, combine = self._induction(original, auto_var)
+            branches, combine = self._induction(original, auto_var, (), names)
         except ValueError as exc:
             raise self._tactic_error("auto_induct", exc) from exc
         kids = [
@@ -734,16 +849,25 @@ class ProofSession:
         self._replace_current(branches, combine)
 
     def _induction(
-        self, clause: Clause, var: Var, arbitrary: Sequence[Var] = ()
+        self,
+        clause: Clause,
+        var: Var,
+        arbitrary: Sequence[Var] = (),
+        names: Optional[CaseNames] = None,
     ) -> Tuple[list[Clause], Combine]:
         result = induction_step(clause, var, self.engine, arbitrary)
         if result is None:
             raise ValueError(f"Induction on {var.name} does not apply to this goal.")
-        branches, combine, _ = result
+        branches, combine, plan = result
+        if names is not None:
+            branches, combine = rename_case_variables(
+                clause, branches, combine, plan.constructor_terms, names
+            )
         for index, branch in enumerate(branches):
             _validate_clause_sorts(branch, self.engine, f"induction branch[{index}]")
         return branches, combine
 
+    @_tactic("rewrite_by_name")
     def rewrite_by_name(self, name: str) -> None:
         """Rewrite the current goal once using a named rule.
 
@@ -756,8 +880,6 @@ class ProofSession:
         Raises:
             ValueError: If no goals remain or the named rule is not found.
         """
-        if not self._open:
-            raise ValueError("No goals left.")
 
         if name in self._ih_rules:
             rule = self._ih_rules[name]
@@ -798,6 +920,7 @@ class ProofSession:
         )
         self._step(rewritten, back)
 
+    @_tactic("rewrite")
     def rewrite(self, rule: Rule) -> None:
         """Rewrite the current goal once using ``rule``.
 
@@ -806,8 +929,6 @@ class ProofSession:
             installed theories). Arbitrary user-provided rules are not allowed.
             Use rewrite_by_name() to apply named rules from the theory.
         """
-        if not self._open:
-            raise ValueError("No goals left.")
         if not self.theory.is_theory_rule(rule):
             raise ValueError(
                 "Cannot apply arbitrary rewrite. Use rewrite_by_name() "
@@ -827,6 +948,7 @@ class ProofSession:
         )
         self._step(rewritten, back)
 
+    @_tactic("rewrite_first")
     def rewrite_first(self, name: str) -> None:
         """Rewrite the current goal, drilling into subterms, applying at most once.
 
@@ -841,8 +963,6 @@ class ProofSession:
         Raises:
             ValueError: If no goals remain or the rule doesn't match.
         """
-        if not self._open:
-            raise ValueError("No goals left.")
 
         if name in self._ih_rules:
             rule = self._ih_rules[name]
@@ -883,6 +1003,7 @@ class ProofSession:
         )
         self._step(rewritten, back)
 
+    @_tactic("rewrite_many")
     def rewrite_many(self, name: str) -> None:
         """Rewrite the current goal, applying the rule everywhere in subtrees.
 
@@ -897,8 +1018,6 @@ class ProofSession:
         Raises:
             ValueError: If no goals remain.
         """
-        if not self._open:
-            raise ValueError("No goals left.")
 
         if name in self._ih_rules:
             rule = self._ih_rules[name]
@@ -966,11 +1085,10 @@ class ProofSession:
         """
         return dict(self._ih_rules)
 
+    @_tactic("exact")
     def exact(self) -> None:
         """Discharge the current goal when it is directly solved."""
 
-        if not self._open:
-            raise ValueError("No goals left.")
         original = self.goals[0]
         try:
             theorem = exact_step(original, self.engine)
@@ -984,11 +1102,28 @@ class ProofSession:
         )
         self._close_current(theorem)
 
+    @_tactic("auto")
+    def auto(self, **options: Any) -> None:
+        """Prove the current goal with the automatic prover (the waterfall:
+        simplification, case splits, and induction when the goal has a
+        candidate variable). ``options`` are passed to
+        :func:`~fiddlehead.proof.prove` (e.g. ``depth``, ``var``,
+        ``induction_depth``). If it fails, the goal stays open and the error
+        carries the failure report."""
+
+        original = self.goals[0]
+        result = prove(original, self.engine, **options)
+        if not result or result.clause_theorem is None:
+            raise TacticError("auto", "the goal was not proved.\n" + render_failure(result))
+        self._record("session-auto", original, solved=True)
+        self._close_current(result.clause_theorem)
+
     def register_lemma(self, lemma: Lemma) -> None:
         """Register a proved lemma in the session theorem environment."""
 
         self.theory.register_lemma(lemma)
 
+    @_tactic("apply_lemma")
     def apply_lemma(self, name: str) -> None:
         """Add a proved lemma to the current goal as a schematic hypothesis.
 
@@ -997,8 +1132,6 @@ class ProofSession:
         (not as a plain assumption, whose variables would be rigid).
         """
 
-        if not self._open:
-            raise ValueError("No goals left.")
         original = self.goals[0]
         lemma_rule = self.theory.lemma_rule(name, orientation="none")
         next_goal = replace(original, ihs=original.ihs + (lemma_rule,))

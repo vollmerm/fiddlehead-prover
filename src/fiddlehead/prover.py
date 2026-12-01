@@ -96,7 +96,7 @@ from .rule_classes import (
     forward_chaining_rule_class,
     rewrite_rule_class,
 )
-from .session import ProofSession
+from .session import ProofSession, TacticError
 from .syntax import (
     App,
     Const,
@@ -249,4 +249,5 @@ __all__ = [
     "register_int_lemmas",
     # interactive sessions
     "ProofSession",
+    "TacticError",
 ]

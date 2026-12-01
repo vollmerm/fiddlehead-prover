@@ -206,7 +206,9 @@ induction step, say), the waterfall tries case analysis on a variable that
 blocks a definition from unfolding, such as `z` in `leq(S(x), z)`. A stuck
 term in such a position, such as `lookup(s, x)` in `leq(lookup(s, x), 0)`,
 is first generalized to a fresh variable. It does this at most twice along
-a path.
+a path. A case split on a variable replaces it in the induction hypotheses
+too (each substitution is justified in the kernel), so no hypothesis is
+lost.
 
 Rule application matches modulo commutativity of `add`/`mul` when plain
 matching fails (the swap is a kernel AC step). It also binds variables that

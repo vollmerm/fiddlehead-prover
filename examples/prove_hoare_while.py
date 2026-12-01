@@ -28,6 +28,7 @@ from fiddlehead.lang.imp import (
     anum, aplus, assign, avar, bfalse, ble, cif, cwhile, determinism, exec_, seq,
 )
 from fiddlehead.lib import install_library
+from fiddlehead.tactics import all_goals, auto
 from fiddlehead.vcg import verify
 
 
@@ -86,22 +87,16 @@ def main() -> None:
     print(f"{{x = 0}} while x <= 0 do x := x + 1 {{x = 1}}  axioms: {axioms(triple)}")
 
     print("\n=== 4. A loop whose body is skip never changes the state ===")
-    n = V("n", "Nat")
-    goal = parse(
-        "halts(n, cwhile(b, skip), s) = true |- exec_s(n, cwhile(b, skip), s) = s",
-        engine,
-        vars={"n": n},
-    )
-    result = prove(goal, engine, var=n)
-    print(f"by prove(..., var=n): {bool(result)}  axioms: {axioms(result.theorem)}")
+    goal = parse("halts(n, cwhile(b, skip), s) = true |- exec_s(n, cwhile(b, skip), s) = s", engine)
+    result = prove(goal, engine)  # picks induction on n itself
+    print(f"by prove: {bool(result)}  axioms: {axioms(result.theorem)}")
 
     session = ProofSession(goal, engine)
-    session.induct(n)
+    session.induct("n", names=["k"])
     session.simp()  # base case: halts(0, ...) = false contradicts H0
-    session.simp()  # step case: unfold exec_s and halts at S(n_S_0)
-    session.cases(V("n_S_0", "Nat"))  # exec_s(n_S_0, skip, s) needs n_S_0's shape
-    session.simp()
-    session.simp()
+    session.simp()  # step case: unfold exec_s and halts at S(k)
+    session.cases("k", names=["m"])  # exec_s(k, skip, s) needs the shape of k
+    session.run(all_goals(auto()))
     print(f"by ProofSession: {session.qed()}  axioms: {axioms(session.theorem)}")
 
     print("\n=== 5. Determinism ===")

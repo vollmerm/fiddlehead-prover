@@ -417,6 +417,215 @@ def case_split_step(
     return stripped, combine
 
 
+# ---------------------------------------------------------------------------
+# Substitution, renaming, and case analysis that keeps hypotheses
+# ---------------------------------------------------------------------------
+
+
+def clause_vars(clause: Clause) -> set[Var]:
+    """The free variables of a clause, including those of its hypotheses."""
+
+    out = set(term_vars(clause.goal))
+    for left, right in clause.assumptions + clause.disequalities:
+        out |= term_vars(left) | term_vars(right)
+    for ih in clause.ihs:
+        hyp = _ih_hyp(ih)
+        if hyp is not None:
+            out |= hyp.free_vars()
+    return out
+
+
+def substitute_clause(clause: Clause, subst: Dict[Var, Term]) -> Clause:
+    """``clause`` with ``subst`` applied everywhere, induction hypotheses
+    included (they keep their names)."""
+
+    def pairs(items: Tuple[Tuple[Term, Term], ...]) -> Tuple[Tuple[Term, Term], ...]:
+        return tuple((apply_subst(l, subst), apply_subst(r, subst)) for l, r in items)
+
+    ihs: list[Rule] = []
+    for ih in clause.ihs:
+        hyp = _ih_hyp(ih)
+        if hyp is None or not (hyp.free_vars() & set(subst)):
+            ihs.append(ih)
+        else:
+            ihs.append(replace(_ih_rule(hyp.subst_free(subst), 0), name=ih.name))
+    return Clause(
+        pairs(clause.assumptions),
+        apply_subst(clause.goal, subst),
+        pairs(clause.disequalities),
+        tuple(ihs),
+    )
+
+
+def rename_case_variables(
+    clause: Clause,
+    branches: Sequence[Clause],
+    combine: Combine,
+    constructor_terms: Sequence[Term],
+    names: "Sequence[str] | Dict[str, Sequence[str]]",
+) -> Tuple[list[Clause], Combine]:
+    """Rename the fresh variables of case ``branches`` (the arguments of
+    ``constructor_terms``) to ``names``: a flat list (across constructors, in
+    order) or a mapping from constructor name to argument names. The
+    theorems are mapped back by instantiation, which is exact because the
+    new names are fresh."""
+
+    if isinstance(names, dict):
+        unknown = set(names) - {t.symbol for t in constructor_terms if isinstance(t, Fun)}
+        if unknown:
+            raise ValueError(f"Unknown constructor(s) in names: {', '.join(sorted(unknown))}")
+    flat = list(names) if not isinstance(names, dict) else []
+    total = sum(len(t.args) for t in constructor_terms if isinstance(t, Fun))
+    if len(flat) > total:
+        raise ValueError(f"{len(flat)} names given, but the cases introduce only {total} variable(s).")
+    used = {v.name for v in clause_vars(clause)}
+    renamings: list[Dict[Var, Var]] = []
+    for ctor in constructor_terms:
+        assert isinstance(ctor, Fun)
+        wanted = list(names.get(ctor.symbol, ())) if isinstance(names, dict) else []
+        renaming: Dict[Var, Var] = {}
+        for arg in ctor.args:
+            name = wanted.pop(0) if wanted else (flat.pop(0) if flat else None)
+            if name is None or not isinstance(arg, Var) or name == arg.name:
+                continue
+            if name in used:
+                raise ValueError(f"The name {name!r} is already used in the goal.")
+            used.add(name)
+            renaming[arg] = Var(name, arg.sort)
+        renamings.append(renaming)
+    renamed = [substitute_clause(b, dict(r)) for b, r in zip(branches, renamings)]
+
+    def combine_renamed(thms: Sequence[K.Theorem]) -> K.Theorem:
+        back = [
+            K.inst(thm, {new: old for old, new in r.items()}) if r else thm
+            for thm, r in zip(thms, renamings)
+        ]
+        return combine(back)
+
+    return renamed, combine_renamed
+
+
+def _swap_eqn(logic: K.LogicEnv, eqn: Eqn, to_new: K.Theorem, source: K.Theorem) -> K.Theorem:
+    """From ``source: l = r`` and ``to_new: x = t``, prove ``l[x:=t] = r[x:=t]``."""
+
+    left = _replace_thm(logic, eqn.lhs, to_new)
+    right = _replace_thm(logic, eqn.rhs, to_new)
+    return K.trans(K.sym(left), K.trans(source, right))
+
+
+def _unswap_eqn(logic: K.LogicEnv, eqn: Eqn, to_new: K.Theorem, source: K.Theorem) -> K.Theorem:
+    """From ``source: l[x:=t] = r[x:=t]`` and ``to_new: x = t``, prove ``l = r``."""
+
+    left = _replace_thm(logic, eqn.lhs, to_new)
+    right = _replace_thm(logic, eqn.rhs, to_new)
+    return K.trans(left, K.trans(source, K.sym(right)))
+
+
+def _transport_hyp(
+    logic: K.LogicEnv, old: Hyp, var: Var, term: Term, to_new: K.Theorem, avoid: set[str]
+) -> Tuple[K.Theorem, Tuple[Var, ...]]:
+    """A proof of ``old[var := term]`` from ``old`` and ``to_new: var = term``,
+    in the form :func:`K.cut` expects, with its binding variables."""
+
+    used = set(avoid)
+    binding = tuple(fresh_var(f"tr_{v.sort or 'x'}", used, v.sort) for v in old.bound)
+    inst = dict(zip(old.bound, binding))
+    premises = [p.subst(inst) for p in old.premises]
+    old_premise_thms = [
+        _unswap_eqn(logic, p, to_new, K.assume(logic, p.subst({var: term}))) for p in premises
+    ]
+    if old.bound or old.premises:
+        concl = K.use_hyp(logic, old, inst, old_premise_thms)
+    else:
+        concl = K.assume(logic, old)
+    return _swap_eqn(logic, old.concl.subst(inst), to_new, concl), binding
+
+
+def case_analysis(
+    clause: Clause, target: Term, engine: Engine
+) -> Optional[Tuple[list[Clause], Combine, Tuple[Term, ...]]]:
+    """Case analysis on ``target``, a datatype variable or term.
+
+    Returns one branch per constructor ``C(a..)`` and the constructor terms.
+    For a variable ``x``, ``x`` is replaced by ``C(a..)`` everywhere,
+    induction hypotheses included (none are dropped). For a term, each
+    branch assumes ``C(a..) = target``.
+    """
+
+    from .generalize import _fresh_var_for_term
+
+    if isinstance(target, Var) and not any(_ih_mentions(ih, {target}) for ih in clause.ihs):
+        result = induction_step(clause, target, engine)
+        if result is None:
+            return None
+        branches, combine, plan = result
+        kept = set(clause.ihs)
+        stripped = [replace(b, ihs=tuple(ih for ih in b.ihs if ih in kept)) for b in branches]
+        return stripped, combine, plan.constructor_terms
+
+    with engine.var_context():
+        fresh = _fresh_var_for_term(target, engine, {v.name for v in clause_vars(clause)})
+    if fresh.sort is None:
+        return None
+    abstracted = replace(clause, assumptions=clause.assumptions + ((fresh, target),))
+    result = induction_step(abstracted, fresh, engine)
+    if result is None:
+        return None
+    branches, combine, plan = result
+    kept = set(clause.ihs)
+    branches = [replace(b, ihs=tuple(ih for ih in b.ihs if ih in kept)) for b in branches]
+    logic = engine.logic
+
+    def finish(thm: K.Theorem) -> K.Theorem:
+        thm = K.inst(thm, {fresh: target})
+        hyp = Hyp.plain(Eqn(target, target))
+        return K.cut(thm, hyp, K.refl(logic, target)) if hyp in thm.hyps else thm
+
+    if not isinstance(target, Var):
+        return branches, lambda thms: finish(combine(thms)), plan.constructor_terms
+
+    # Substitute the variable by the constructor term in each branch.
+    substituted: list[Clause] = []
+    backs: list[Back] = []
+    for branch, ctor in zip(branches, plan.constructor_terms):
+        eq_pair = (ctor, target)
+        rest = replace(
+            branch, assumptions=tuple(a for a in branch.assumptions if a != eq_pair)
+        )
+        new_branch = substitute_clause(rest, {target: ctor})
+        substituted.append(new_branch)
+        backs.append(_substitution_back(logic, rest, target, ctor, clause_vars(branch)))
+    return (
+        substituted,
+        lambda thms: finish(combine([back(t) for back, t in zip(backs, thms)])),
+        plan.constructor_terms,
+    )
+
+
+def _substitution_back(
+    logic: K.LogicEnv, original: Clause, var: Var, term: Term, avoid: set[Var]
+) -> Back:
+    """From a theorem for ``original[var := term]``, a theorem for
+    ``original`` plus the hypothesis ``term = var``."""
+
+    eq_hyp = Hyp.plain(Eqn(term, var))
+    old_hyps = {h.subst_free({var: term}): h for h in clause_hyps(original)}
+    avoid_names = {v.name for v in avoid}
+
+    def back(thm: K.Theorem) -> K.Theorem:
+        to_new = K.sym(K.assume(logic, eq_hyp))  # var = term
+        out = K.trans(_replace_thm(logic, original.goal, to_new), thm)
+        for new_hyp in sorted(thm.hyps, key=str):
+            old = old_hyps.get(new_hyp)
+            if old is None or old == new_hyp:
+                continue
+            proof, binding = _transport_hyp(logic, old, var, term, to_new, avoid_names)
+            out = K.cut(out, new_hyp, proof, binding)
+        return out
+
+    return back
+
+
 def _blocked_on(pattern: Term, term: Term, constructors: Container[str]) -> Optional[set[Term]]:
     """Subterms of ``term`` sitting where ``pattern`` has a constructor but
     ``term`` has a variable or a non-constructor term: instantiating them
@@ -492,10 +701,11 @@ def case_analysis_step(
     generalized to a fresh variable (and instantiated back afterwards)."""
 
     if isinstance(target, Var):
-        return case_split_step(clause, target, engine)
+        analysis = case_analysis(clause, target, engine)
+        return None if analysis is None else (analysis[0], analysis[1])
     from .generalize import _fresh_var_for_term
 
-    var = _fresh_var_for_term(target, engine)
+    var = _fresh_var_for_term(target, engine, {v.name for v in clause_vars(clause)})
     if var.sort is None:
         return None
     cases = case_split_step(_abstract_term(clause, target, var), var, engine)
@@ -1528,6 +1738,7 @@ class ProofResult:
     clause's assumptions that the proof used. ``theorem.axioms`` lists the
     axioms it depends on. ``trace`` holds the search tree (render it with
     ``render_proof_trace``); ``reason`` explains a failure.
+    ``clause_theorem`` is the theorem in clause form (``H |- goal = true``).
     """
 
     ok: bool
@@ -1538,6 +1749,7 @@ class ProofResult:
     counterexample: Optional[Counterexample] = None
     suggestions: Tuple[Clause, ...] = ()
     lemmas: Tuple[K.Theorem, ...] = ()
+    clause_theorem: Optional[K.Theorem] = None
 
     def __bool__(self) -> bool:
         return self.ok
@@ -1893,7 +2105,7 @@ def prove(
     induction_depth: int = 1,
     generalize: bool = True,
     destructor_elim: bool = True,
-    auto_induction: bool = False,
+    auto_induction: Optional[bool] = None,
     speculate: int = 0,
     diagnose: bool = True,
 ) -> ProofResult:
@@ -1903,8 +2115,10 @@ def prove(
     kernel theorem; ``result.trace`` holds the search tree and
     ``result.reason`` explains a failure. Pass ``var=`` to prove by induction
     on that variable; the scheme is looked up from the variable's sort unless
-    ``scheme=`` or ``scheme_name=`` is given. Pass ``auto_induction=True`` to
-    let the prover pick the variable. Invalid induction requests (unknown
+    ``scheme=`` or ``scheme_name=`` is given. Without ``var=``, the prover
+    picks an induction variable itself when the clause has a candidate
+    (``auto_induction=False`` turns this off; ``True`` requires a
+    candidate). Invalid induction requests (unknown
     scheme, sort mismatch, variable not in the clause) raise ``ValueError``
     rather than failing silently.
 
@@ -1915,6 +2129,13 @@ def prove(
     reported in ``result.lemmas``.
     """
 
+    if auto_induction is None:
+        auto_induction = (
+            var is None
+            and scheme is None
+            and scheme_name is None
+            and has_induction_candidate(clause, engine)
+        )
     chosen_scheme = _validate_induction_request(
         clause, engine, var, scheme, scheme_name, auto_induction
     )
@@ -1939,7 +2160,9 @@ def prove(
             root,
         )
     if thm is not None:
-        return ProofResult(ok=True, trace=trace, theorem=statement_theorem(thm))
+        return ProofResult(
+            ok=True, trace=trace, theorem=statement_theorem(thm), clause_theorem=thm
+        )
     reason = _failure_reason(stats, depth)
     if not diagnose:
         return ProofResult(ok=False, trace=trace, reason=reason, stuck=tuple(stats.stuck))
@@ -1977,6 +2200,16 @@ def prove(
         if retried is not None:
             return retried
     return failed
+
+
+def has_induction_candidate(clause: Clause, engine: Engine) -> bool:
+    """Whether the prover can pick an induction variable for ``clause``."""
+
+    try:
+        choose_induction_var(clause, engine)
+    except ValueError:
+        return False
+    return True
 
 
 def _sync_symbols(clause: Clause, engine: Engine) -> None:
@@ -2070,8 +2303,16 @@ def _blocking_term(goal: Term, ih: Rule) -> Optional[Term]:
 def _dedupe_stuck(stuck: Sequence[StuckGoal]) -> Tuple[StuckGoal, ...]:
     seen: set[Term] = set()
     out: list[StuckGoal] = []
-    # Induction steps (goals with IHs) are the most informative.
-    for goal in sorted(stuck, key=lambda g: (not g.clause.ihs, not g.notes)):
+
+    # Most informative first: induction steps (goals with IHs), then goals
+    # that are not just ``false`` (a failed contradiction), then those with
+    # fewer hypotheses from case splits, then smaller ones.
+    def rank(goal: StuckGoal) -> Tuple[bool, bool, bool, int, int]:
+        clause = goal.clause
+        hyps = len(clause.assumptions) + len(clause.disequalities)
+        return (not clause.ihs, not goal.notes, clause.goal == false, hyps, len(_subterms(clause.goal)))
+
+    for goal in sorted(stuck, key=rank):
         key = clause_sequent(goal.clause).concl.lhs
         if key in seen:
             continue

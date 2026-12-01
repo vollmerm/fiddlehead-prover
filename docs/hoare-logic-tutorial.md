@@ -255,28 +255,32 @@ induction on fuel. For example, a loop whose body is `skip` never changes
 the state:
 
 ```python
-n = V("n", "Nat")
-goal = parse("halts(n, cwhile(b, skip), s) = true |- exec_s(n, cwhile(b, skip), s) = s",
-             engine, vars={"n": n})
-prove(goal, engine, var=n)
+goal = parse("halts(n, cwhile(b, skip), s) = true |- exec_s(n, cwhile(b, skip), s) = s", engine)
+prove(goal, engine)   # finds the induction on n itself
 ```
 
 The same proof can be done step by step with a `ProofSession`:
 
 ```python
+from fiddlehead.tactics import all_goals, auto
+
 session = ProofSession(goal, engine)
-session.induct(n)
+session.induct("n", names=["k"])  # cases n = 0 and n = S(k)
 session.simp()                    # base case: halts(0, ...) = false contradicts H0
-session.simp()                    # step case: unfold exec_s and halts at S(n_S_0)
-session.cases(V("n_S_0", "Nat"))  # exec_s(n_S_0, skip, s) needs the shape of n_S_0
-session.simp()
-session.simp()
+session.simp()                    # step case: unfold exec_s and halts at S(k)
+session.cases("k", names=["m"])   # exec_s(k, skip, s) needs the shape of k
+session.run(all_goals(auto()))    # the automatic prover finishes both cases
 session.qed()
 ```
 
 `session.show()` prints the current goal at any point. The step case's
 induction hypothesis is generalized over `b` and `s`, so it applies to the
-state after the loop body as well as the starting state.
+state after the loop body as well as the starting state. `cases` keeps it,
+with `k` replaced by `S(m)`.
+
+A tactic that fails, or would change nothing, raises `TacticError` and
+leaves the session as it was. `session.auto()` alone, right after `induct`,
+also proves each case.
 
 ---
 

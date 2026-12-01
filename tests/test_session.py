@@ -7,6 +7,7 @@ from fiddlehead.prover import (
     Clause,
     Const,
     ProofSession,
+    TacticError,
     Rule,
     S,
     V,
@@ -249,8 +250,8 @@ class TestSessionSimp:
 
         assert session.current_goal() is None
 
-    def test_simp_preserves_goal_when_not_solved(self, session_env: dict) -> None:
-        """Should keep goal when simplification doesn't solve it."""
+    def test_simp_without_progress_raises_and_keeps_goal(self, session_env: dict) -> None:
+        """A simp that changes nothing raises and leaves the goal as it was."""
         engine = session_env["engine"]
         x = session_env["x"]
         y = session_env["y"]
@@ -258,7 +259,8 @@ class TestSessionSimp:
         goal = Clause((), App("eq", x, y))
         session = ProofSession(goal, engine)
 
-        session.simp()
+        with pytest.raises(TacticError, match="simp failed: the goal is unchanged"):
+            session.simp()
 
         assert session.current_goal() is not None
         assert session.current_goal().goal == goal.goal
@@ -281,8 +283,8 @@ class TestSessionSplit:
 
         assert len(session.goals) == 2
 
-    def test_split_non_if_returns_same_goal(self, session_env: dict) -> None:
-        """Should return the same goal when splitting non-if."""
+    def test_split_non_if_raises_and_keeps_goal(self, session_env: dict) -> None:
+        """Splitting a goal with nothing to split raises; the goal stays."""
         engine = session_env["engine"]
         x = session_env["x"]
         y = session_env["y"]
@@ -290,7 +292,8 @@ class TestSessionSplit:
         goal = Clause((), App("eq", x, y))
         session = ProofSession(goal, engine)
 
-        session.split()
+        with pytest.raises(TacticError, match="split failed"):
+            session.split()
 
         assert len(session.goals) == 1
         assert session.goals[0].goal == goal.goal

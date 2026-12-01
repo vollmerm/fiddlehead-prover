@@ -993,16 +993,6 @@ def _check_theory_install_conflicts(
             )
 
 
-def _has_induction_candidate(clause: Clause, engine: Engine) -> bool:
-    from .select_induction import choose_induction_var
-
-    try:
-        choose_induction_var(clause, engine)
-    except ValueError:
-        return False
-    return True
-
-
 def _preflight_engine(engine: Engine) -> Engine:
     """A throwaway copy of ``engine`` (own kernel link) for install checks."""
 
@@ -1105,7 +1095,6 @@ def _install_theory_impl(
             engine,
             depth=lemma.depth,
             var=lemma.var,
-            auto_induction=lemma.var is None and _has_induction_candidate(lemma.clause, engine),
             induction_depth=lemma.induction_depth,
         )
         if not result or result.theorem is None:

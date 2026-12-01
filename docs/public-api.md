@@ -272,7 +272,9 @@ assert list_scheme is not None
 
 Passing `var=` to `prove` proves the clause by induction on that variable.
 The scheme is looked up from the variable's sort; pass `scheme=` or
-`scheme_name=` to override.
+`scheme_name=` to override. Without `var=`, `prove` picks an induction
+variable itself when the goal has a candidate; `auto_induction=False` turns
+that off.
 
 ```python
 assert prove(goal, engine, var=x, depth=8, induction_depth=1)
@@ -290,7 +292,7 @@ A failed result carries a `counterexample` (when small instances show the
 goal is false), the `stuck` goals, and lemma `suggestions`:
 
 ```python
-result = prove(parse("rev(rev(xs)) = xs", engine), engine, auto_induction=True)
+result = prove(parse("rev(rev(xs)) = xs", engine), engine)
 print(render_failure(result))
 # Stuck goal 1: ...
 #   IH.0: rev(rev(xs_cons_1)) = xs_cons_1
@@ -298,7 +300,7 @@ print(render_failure(result))
 # Lemmas that might help (not refuted by testing):
 #   rev(append(u0, cons(xs_cons_0, nil))) = cons(xs_cons_0, rev(u0))
 
-result = prove(goal, engine, auto_induction=True, speculate=1)  # proves the lemma too
+result = prove(goal, engine, speculate=1)  # proves the lemma too
 ```
 
 `find_counterexample(clause, engine)` runs the counterexample search on its
@@ -356,16 +358,53 @@ which makes anonymous REPL registrations available to `rewrite_by_name(...)`.
 Beyond `simp`, `induct`, `split`, rewriting and `exact`, sessions offer:
 
 ```python
-session.induct(xs, arbitrary=[acc])   # generalize acc in the IH
-session.cases(xs)                     # one goal per constructor (also Booleans)
+session.induct("xs", names=["h", "t"])    # cases nil and cons(h, t)
+session.induct("xs", arbitrary=["acc"])   # generalize acc in the IH
+session.cases("k", names=["m"])           # one goal per constructor (also Booleans)
+session.auto()                            # the automatic prover on this goal
 session.have("snoc", "rev(append(u, cons(h, nil))) = cons(h, rev(u))")
-session.apply("my-lemma")             # goal := the lemma's hypotheses
-session.intro()                       # implies(a, b): assume a, prove b
+session.apply("my-lemma")                 # goal := the lemma's hypotheses
+session.intro()                           # implies(a, b): assume a, prove b
 session.undo()
-print(session.show())                 # numbered hypotheses and the goal
+print(session.show())                     # numbered hypotheses and the goal
 ```
 
-A failing tactic's error lists the rules that match the current goal.
+Variables can be given by name (`"xs"`) or as `Var`s. `names=` names the
+variables a case introduces: a list across the constructors in order, or a
+mapping such as `{"cons": ["h", "t"]}`. Without it, they are named after the
+variable and constructor (`xs_cons_0`, `xs_cons_1`).
+
+`cases` on a variable replaces it by each constructor everywhere, including
+in the induction hypotheses, so none are lost. `auto` runs the same
+search as `prove` (simplification, case splits, and induction) on the
+current goal; `auto(depth=..., var=...)` passes options to it.
+
+A tactic that fails, or that would leave the goal unchanged, raises
+`TacticError` and leaves the session as it was. The error lists the
+hypotheses and the rules that match the current goal; `auto`'s error
+carries the full failure report (counterexample, stuck goals, suggested
+lemmas).
+
+### Tactics as values
+
+`fiddlehead.tactics` has a function for each tactic and combinators for
+chaining them. `session.run(...)` applies tactics as a single step: if any
+fails, nothing changes, and `undo()` reverts the whole run.
+
+```python
+from fiddlehead.tactics import all_goals, auto, induct, simp, try_
+
+session.run(induct("n") >> auto())             # auto on every case
+session.run(induct("n"), all_goals(try_(simp())))
+```
+
+- `t1 >> t2` (`then`): apply `t1`, then `t2` to each goal it produced
+- `try_(t)`: apply `t`, or do nothing if it fails or makes no progress
+- `first(t1, t2, ...)`: the first tactic that succeeds
+- `repeat(t)`: apply `t` to the goal and the goals it produces until it fails
+- `all_goals(t)`: apply `t` to every open goal
+
+`str(tactic)` is its script text, such as `induct('n') >> auto()`.
 
 ## Worked example: natural-number proof
 

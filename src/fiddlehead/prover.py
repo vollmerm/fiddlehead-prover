@@ -76,6 +76,7 @@ from .declare import ProofFailed, declare_datatype, declare_function, define, le
 from .logic import KernelError, LogicEnv, Theorem
 from .parse import ParseError, parse, parse_clause, parse_term
 from .notation import declare_program_variables, pretty, pretty_clause, pretty_theorem
+from .display import view
 from .testing import Counterexample, find_counterexample
 from .proof import (
     Clause,
@@ -211,6 +212,7 @@ __all__ = [
     "pretty",
     "pretty_clause",
     "pretty_theorem",
+    "view",
     "declare_program_variables",
     "ParseError",
     "Theorem",

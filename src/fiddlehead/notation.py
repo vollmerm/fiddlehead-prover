@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tupl
 from .syntax import Fun, Term, TypeConst, TypeVar, Var, apply_subst
 
 if TYPE_CHECKING:
+    from .logic.formula import Hyp
     from .logic.kernel import Theorem
     from .proof import Clause
     from .validation import EngineLike, SortSignature
@@ -844,6 +845,7 @@ class Formatter:
     terms when there is no engine."""
 
     def __init__(self, engine: "Optional[EngineLike]" = None, unicode: bool = False) -> None:
+        self.unicode = unicode
         self._printer = _Printer(engine, notation_table(engine), unicode) if engine is not None else None
 
     def term(self, term: Term, sort: Optional[str] = None) -> str:
@@ -873,18 +875,22 @@ class Formatter:
             return f"{left} != {right}"
         return self.formula(Fun("neq", (left, right)))
 
+    def hypothesis(self, hyp: "Hyp") -> str:
+        """A kernel hypothesis; a schematic one is shown as a rule
+        (``forall n s. l = r if p``)."""
+
+        text = self.equation(hyp.concl.lhs, hyp.concl.rhs)
+        if hyp.premises:
+            text += " if " + ", ".join(self.equation(p.lhs, p.rhs) for p in hyp.premises)
+        if hyp.bound:
+            text = f"forall {' '.join(v.name for v in hyp.bound)}. {text}"
+        return text
+
     def theorem(self, thm: "Theorem") -> str:
         """``hyps |- l = r``; schematic hypotheses are shown as rules."""
 
-        turnstile = "|-"
-        hyps = []
-        for hyp in sorted(thm.hyps, key=str):
-            text = self.equation(hyp.concl.lhs, hyp.concl.rhs)
-            if hyp.premises:
-                text += " if " + ", ".join(self.equation(p.lhs, p.rhs) for p in hyp.premises)
-            if hyp.bound:
-                text = f"forall {' '.join(v.name for v in hyp.bound)}. {text}"
-            hyps.append(text)
+        turnstile = "⊢" if self.unicode else "|-"
+        hyps = [self.hypothesis(hyp) for hyp in sorted(thm.hyps, key=str)]
         concl = self.equation(thm.concl.lhs, thm.concl.rhs)
         return f"{', '.join(hyps)} {turnstile} {concl}" if hyps else f"{turnstile} {concl}"
 

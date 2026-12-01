@@ -143,7 +143,7 @@ def parse_clause(
     disequalities = tuple(
         (apply_subst(l, mapping), apply_subst(r, mapping)) for kind, l, r in hyps if kind == "neq"
     )
-    return Clause(assumptions, goal, disequalities)
+    return Clause(assumptions, goal, disequalities, engine=engine)  # type: ignore[arg-type]
 
 
 def parse(text: str, engine: EngineLike, vars: Mapping[str, Var] | None = None) -> "Clause":

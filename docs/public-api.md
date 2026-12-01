@@ -375,7 +375,7 @@ session.have("snoc", "rev(append(u, cons(h, nil))) = cons(h, rev(u))")
 session.apply("my-lemma")                 # goal := the lemma's hypotheses
 session.intro()                           # implies(a, b): assume a, prove b
 session.undo()
-print(session.show())                     # numbered hypotheses and the goal
+print(session.show())                     # named hypotheses and the goal
 ```
 
 Variables can be given by name (`"xs"`) or as `Var`s. `names=` names the
@@ -414,6 +414,10 @@ session.run(induct("n"), all_goals(try_(simp())))
 - `all_goals(t)`: apply `t` to every open goal
 
 `str(tactic)` is its script text, such as `induct('n') >> auto()`.
+
+In a Jupyter notebook, a session that is the value of a cell shows its
+goals formatted, and so do clauses, theorems, proof results and Hoare
+triples; see [notebooks.md](notebooks.md).
 
 ## Worked example: natural-number proof
 

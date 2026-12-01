@@ -21,8 +21,8 @@ entailment theorems. So the rules are sound by construction: every
 from __future__ import annotations
 
 
-from dataclasses import dataclass, replace
-from typing import Any, Dict, Optional, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .certify import force
 from .lang.assertions import aand, abool, anot, holds, subst_assn
@@ -30,7 +30,7 @@ from .lang.imp import assign, cif, cwhile, exec_s, halts, seq, skip
 from .logic import kernel as K
 from .logic.formula import Eqn, Hyp, Sequent
 from .proof import Clause, ProofResult, _ih_rule, prove, render_failure
-from .rewrite import Engine
+from .rewrite import Engine, engine_for
 from .syntax import App, Fun, Term, V, Var, false, true
 from .theory import get_theorem_environment
 
@@ -49,12 +49,17 @@ def triple_sequent(pre: Term, cmd: Term, post: Term) -> Sequent:
 
 @dataclass(frozen=True)
 class Triple:
-    """``{pre} cmd {post}``, carrying its kernel theorem."""
+    """``{pre} cmd {post}``, carrying its kernel theorem.
+
+    ``invariants`` records the invariant each loop of ``cmd`` was proved
+    with, as ``(loop, invariant)`` pairs; it is only used for display.
+    """
 
     pre: Term
     cmd: Term
     post: Term
     theorem: K.Theorem
+    invariants: Tuple[Tuple[Term, Term], ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         expected = triple_sequent(self.pre, self.cmd, self.post)
@@ -62,7 +67,12 @@ class Triple:
             raise ValueError(f"{self.theorem} does not prove the triple {self}")
 
     def __str__(self) -> str:
-        return f"{{{self.pre}}} {self.cmd} {{{self.post}}}"
+        return show_triple(self, engine_for(self.theorem.env))
+
+    def _repr_html_(self) -> str:
+        from .display import triple_html
+
+        return triple_html(self)
 
 
 class HoareError(ValueError):
@@ -227,7 +237,10 @@ class HoareLogic:
             subst,
             [(_premise(_P, _C1, _Q), first), (_premise(_Q, _C2, _R), second)],
         )
-        return Triple(first.pre, seq(first.cmd, second.cmd), second.post, thm)
+        return Triple(
+            first.pre, seq(first.cmd, second.cmd), second.post, thm,
+            first.invariants + second.invariants,
+        )
 
     def if_(self, cond: Term, pre: Term, then: Triple, orelse: Triple) -> Triple:
         """``{P /\\ b} c1 {Q}``, ``{P /\\ ~b} c2 {Q}``  ==>  ``{P} if b c1 c2 {Q}``"""
@@ -245,7 +258,10 @@ class HoareLogic:
                 (_premise(aand(_P, anot(abool(_B))), _C2, _Q), orelse),
             ],
         )
-        return Triple(pre, cif(cond, then.cmd, orelse.cmd), then.post, thm)
+        return Triple(
+            pre, cif(cond, then.cmd, orelse.cmd), then.post, thm,
+            then.invariants + orelse.invariants,
+        )
 
     def while_(self, cond: Term, body: Triple) -> Triple:
         """``{I /\\ b} c {I}``  ==>  ``{I} while b do c {I /\\ ~b}``"""
@@ -257,8 +273,10 @@ class HoareLogic:
         thm = self._apply(
             self._while_thm(), subst, [(_premise(aand(_I, abool(_B)), _C, _I), body)]
         )
+        loop = cwhile(cond, body.cmd)
         return Triple(
-            invariant, cwhile(cond, body.cmd), aand(invariant, anot(abool(cond))), thm
+            invariant, loop, aand(invariant, anot(abool(cond))), thm,
+            body.invariants + ((loop, invariant),),
         )
 
     def entails(self, stronger: Term, weaker: Term, **options: Any) -> K.Theorem:
@@ -284,10 +302,22 @@ class HoareLogic:
     def show(self, triple: Triple, unicode: bool = False) -> str:
         """``{pre} cmd {post}`` in the engine's notation."""
 
-        pre = self.format(triple.pre, "Assn", unicode)
-        cmd = self.format(triple.cmd, "Com", unicode)
-        post = self.format(triple.post, "Assn", unicode)
-        return f"{{{pre}}} {cmd} {{{post}}}"
+        return show_triple(triple, self.engine, unicode)
+
+    def decorated(self, triple: Triple, unicode: bool = False) -> str:
+        """The triple as a decorated program, one statement per line, with
+        each loop's invariant before it::
+
+            {true}
+            x := 0;
+            {true}
+            while x != a do
+              x := x + 1
+            end
+            {x = a}
+        """
+
+        return "\n".join(line for _, line in decorated_lines(triple, self.engine, unicode))
 
     def _vc_failure(self, stronger: Term, weaker: Term, result: ProofResult) -> str:
         """The failed condition, with its substitutions carried out, and the
@@ -334,7 +364,63 @@ class HoareLogic:
             vc = K.inst(self.entails(triple.post, new_post, **options), {_S: final})
             hyp = Hyp.plain(Eqn(holds(triple.post, final), true))
             thm = K.cut(vc, hyp, thm) if hyp in vc.hyps else vc
-        return Triple(new_pre, triple.cmd, new_post, thm)
+        return Triple(new_pre, triple.cmd, new_post, thm, triple.invariants)
+
+
+def show_triple(triple: Triple, engine: Optional[Engine] = None, unicode: bool = False) -> str:
+    """``{pre} cmd {post}`` in the engine's notation (raw terms without one)."""
+
+    from .notation import Formatter
+
+    fmt = Formatter(engine, unicode)
+    pre, post = fmt.term(triple.pre, "Assn"), fmt.term(triple.post, "Assn")
+    return f"{{{pre}}} {fmt.term(triple.cmd, 'Com')} {{{post}}}"
+
+
+def decorated_lines(
+    triple: Triple, engine: Optional[Engine] = None, unicode: bool = False
+) -> List[Tuple[str, str]]:
+    """The triple as a decorated program: ``(kind, line)`` pairs, where
+    ``kind`` is ``"pre"``, ``"post"``, ``"invariant"`` or ``"code"``. Each
+    loop is preceded by its invariant (when the triple records it)."""
+
+    from .notation import Formatter
+
+    fmt = Formatter(engine, unicode)
+    invariants = dict(triple.invariants)
+    lines: List[Tuple[str, str]] = [("pre", f"{{{fmt.term(triple.pre, 'Assn')}}}")]
+
+    def flatten(cmd: Term) -> List[Term]:
+        if isinstance(cmd, Fun) and cmd.symbol == "seq" and len(cmd.args) == 2:
+            return flatten(cmd.args[0]) + flatten(cmd.args[1])
+        return [cmd]
+
+    def layout(cmd: Term, indent: str, last: bool) -> None:
+        parts = flatten(cmd)
+        for index, part in enumerate(parts):
+            end = "" if last and index == len(parts) - 1 else ";"
+            block(part, indent, end)
+
+    def block(cmd: Term, indent: str, end: str) -> None:
+        if isinstance(cmd, Fun) and cmd.symbol == "cwhile" and len(cmd.args) == 2:
+            invariant = invariants.get(cmd)
+            if invariant is not None:
+                lines.append(("invariant", f"{indent}{{{fmt.term(invariant, 'Assn')}}}"))
+            lines.append(("code", f"{indent}while {fmt.term(cmd.args[0], 'BExp')} do"))
+            layout(cmd.args[1], indent + "  ", True)
+            lines.append(("code", f"{indent}end{end}"))
+        elif isinstance(cmd, Fun) and cmd.symbol == "cif" and len(cmd.args) == 3:
+            lines.append(("code", f"{indent}if {fmt.term(cmd.args[0], 'BExp')} then"))
+            layout(cmd.args[1], indent + "  ", True)
+            lines.append(("code", f"{indent}else"))
+            layout(cmd.args[2], indent + "  ", True)
+            lines.append(("code", f"{indent}end{end}"))
+        else:
+            lines.append(("code", f"{indent}{fmt.term(cmd, 'Com')}{end}"))
+
+    layout(triple.cmd, "", True)
+    lines.append(("post", f"{{{fmt.term(triple.post, 'Assn')}}}"))
+    return lines
 
 
 def _program_variables_in(term: Term) -> set[int]:
@@ -394,4 +480,14 @@ def hoare_logic(engine: Engine) -> HoareLogic:
     return found
 
 
-__all__ = ["FUEL", "STATE", "HoareError", "HoareLogic", "Triple", "hoare_logic", "triple_sequent"]
+__all__ = [
+    "FUEL",
+    "STATE",
+    "HoareError",
+    "HoareLogic",
+    "Triple",
+    "decorated_lines",
+    "hoare_logic",
+    "show_triple",
+    "triple_sequent",
+]

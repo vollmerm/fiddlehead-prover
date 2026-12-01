@@ -130,7 +130,8 @@ loops appear (or maps each `cwhile(b, c)` term to one).
 triple = verify(engine, "{true} x := 0; while x != a do x := x + 1 end {x = a}",
                 invariants=["true"])
 assert triple.theorem.axioms == frozenset()
-hoare_logic(engine).show(triple)   # {true} x := 0; while x != a do ... end {x = a}
+print(triple)                      # {true} x := 0; while x != a do ... end {x = a}
+print(hoare_logic(engine).decorated(triple))   # one statement per line, with invariants
 ```
 
 If a condition cannot be proved, `HoareError` shows it with its

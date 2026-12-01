@@ -41,6 +41,7 @@ from .proof import (
     clause_vars,
     clause_solved,
     decompose_clause,
+    ih_names,
     exact_step,
     induction_step,
     prove,
@@ -437,14 +438,7 @@ class ProofSession:
         * ``H.<i>``: non-ground assumptions. Their variables are the clause's
           fixed unknowns, so they are rigid and only rewrite exact occurrences.
         """
-        rules: Dict[str, Rule] = {}
-        counter = 0
-        for ih in clause.ihs:
-            if ih.name is not None and not ih.name.startswith("IH."):
-                rules[ih.name] = ih
-                continue
-            rules[f"IH.{counter}"] = ih
-            counter += 1
+        rules: Dict[str, Rule] = dict(zip(ih_names(clause), clause.ihs))
         for index, (lhs, rhs) in enumerate(clause.assumptions):
             if is_ground(lhs) and is_ground(rhs):
                 continue
@@ -1245,3 +1239,8 @@ class ProofSession:
 
     def __str__(self) -> str:
         return self.describe()
+
+    def _repr_html_(self) -> str:
+        from .display import session_html
+
+        return session_html(self)

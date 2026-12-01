@@ -579,6 +579,13 @@ class Theorem:
         tail = f", axioms={sorted(self.axioms)}" if self.axioms else ""
         return f"Theorem({self.sequent}{tail})"
 
+    def _repr_html_(self) -> str:
+        """Notebook display (presentation only; not part of the kernel's rules)."""
+
+        from ..display import theorem_html
+
+        return theorem_html(self)
+
 
 def _same_env(*theorems: Theorem) -> LogicEnv:
     env = theorems[0].env

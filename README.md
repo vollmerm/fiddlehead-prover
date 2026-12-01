@@ -17,6 +17,8 @@ Fiddlehead works with first-order terms and equality goals. It can:
 - load small theories with scoped rewrites and induction schemes
 - read and print terms in the notation theories declare (`xs ++ ys`,
   `x := x + 1; while x != a do ... end`; see [`docs/notation.md`](docs/notation.md))
+- show goals, theorems, proof results, and Hoare triples formatted in
+  Jupyter notebooks ([`docs/notebooks.md`](docs/notebooks.md))
 - explain failed proofs: counterexamples, stuck goals, and suggested lemmas
   (which it can also prove for you with `speculate=1`)
 - verify small imperative programs with Hoare logic, and a compiler from

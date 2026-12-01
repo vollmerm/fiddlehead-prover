@@ -71,12 +71,21 @@ class Clause:
     rewrite rules. An IH may be schematic: its non-``rigid`` variables are
     bound by the hypothesis and may be instantiated freely, provided the
     rule's ``conditions`` hold for that instance.
+
+    ``engine``, when set (``parse`` sets it), is only used to display the
+    clause in that engine's notation.
     """
 
     assumptions: Tuple[Tuple[Term, Term], ...]
     goal: Term
     disequalities: Tuple[Tuple[Term, Term], ...] = ()
     ihs: Tuple[Rule, ...] = ()
+    engine: Optional[Engine] = field(default=None, repr=False, compare=False)
+
+    def _repr_html_(self) -> str:
+        from .display import clause_html
+
+        return clause_html(self, self.engine)
 
 
 # ---------------------------------------------------------------------------
@@ -1761,6 +1770,11 @@ class ProofResult:
             return f"ProofResult(ok=True, theorem={self.theorem})"
         return f"ProofResult(ok=False, reason={self.reason!r})"
 
+    def _repr_html_(self) -> str:
+        from .display import result_html
+
+        return result_html(self)
+
 
 def statement_theorem(thm: K.Theorem) -> K.Theorem:
     """Present a clause theorem ``H |- eq(l, r) = true`` as ``H |- l = r``."""
@@ -2644,21 +2658,48 @@ def _format_goal(goal: Term, fmt: "Optional[Formatter]" = None) -> str:
     return (fmt or Formatter()).formula(goal)
 
 
-def _format_clause(clause: Clause, fmt: "Optional[Formatter]" = None) -> str:
-    """Numbered hypotheses and the goal, one per line."""
+def ih_names(clause: Clause) -> list[str]:
+    """The names proof sessions use for the clause's induction hypotheses
+    and applied lemmas: their own name, or ``IH.0``, ``IH.1``, ..."""
+
+    names: list[str] = []
+    counter = 0
+    for ih in clause.ihs:
+        if ih.name is not None and not ih.name.startswith("IH."):
+            names.append(ih.name)
+        else:
+            names.append(f"IH.{counter}")
+            counter += 1
+    return names
+
+
+def clause_hypotheses(clause: Clause, fmt: "Optional[Formatter]" = None) -> list[tuple[str, str]]:
+    """The clause's hypotheses as ``(name, text)``: assumptions ``H.i``,
+    disequalities ``D.i``, then induction hypotheses and lemmas."""
 
     from .notation import Formatter
 
     fmt = fmt or Formatter()
-    lines = []
+    out = []
     for index, (left, right) in enumerate(clause.assumptions):
-        lines.append(f"H{index}: {fmt.equation(left, right)}")
+        out.append((f"H.{index}", fmt.equation(left, right)))
     for index, (left, right) in enumerate(clause.disequalities):
-        lines.append(f"D{index}: {fmt.disequation(left, right)}")
-    for index, ih in enumerate(clause.ihs):
+        out.append((f"D.{index}", fmt.disequation(left, right)))
+    for name, ih in zip(ih_names(clause), clause.ihs):
         cond = ""
         if ih.conditions:
             cond = " if " + ", ".join(fmt.equation(l, r) for l, r in ih.conditions)
-        lines.append(f"{ih.name or f'IH.{index}'}: {fmt.equation(ih.lhs, ih.rhs)}{cond}")
-    lines.append(f"|- {fmt.formula(clause.goal)}")
+        out.append((name, f"{fmt.equation(ih.lhs, ih.rhs)}{cond}"))
+    return out
+
+
+def _format_clause(clause: Clause, fmt: "Optional[Formatter]" = None) -> str:
+    """Named hypotheses and the goal, one per line."""
+
+    from .notation import Formatter
+
+    fmt = fmt or Formatter()
+    lines = [f"{name}: {text}" for name, text in clause_hypotheses(clause, fmt)]
+    turnstile = "⊢" if fmt.unicode else "|-"
+    lines.append(f"{turnstile} {fmt.formula(clause.goal)}")
     return "\n".join(lines)

@@ -291,7 +291,7 @@ from fiddlehead.tactics import all_goals, auto
 
 session = ProofSession(goal, engine)
 session.induct("n", names=["k"])  # cases n = 0 and n = S(k)
-session.simp()                    # base case: halts(0, ...) = false contradicts H0
+session.simp()                    # base case: halts(0, ...) = false contradicts H.0
 session.simp()                    # step case: unfold exec_s and halts at S(k)
 session.cases("k", names=["m"])   # exec_s(k, skip, s) needs the shape of k
 session.run(all_goals(auto()))    # the automatic prover finishes both cases

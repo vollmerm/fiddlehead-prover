@@ -45,6 +45,7 @@ pip install -e .
 - [The Trusted Kernel](kernel.md)
 - [The Library: theories, IMP, and Hoare logic](library.md)
 - [Notation: writing and reading terms](notation.md)
+- [Working in Jupyter notebooks](notebooks.md)
 - [Integer Arithmetic Tutorial](integer-theory.md)
 - [Hoare Logic Tutorial](hoare-logic-tutorial.md)
 - `examples/` directory for larger proof scripts

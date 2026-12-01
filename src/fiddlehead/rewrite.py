@@ -9,6 +9,7 @@ Higher-level proof modules build on this engine.
 """
 
 from contextlib import contextmanager
+import weakref
 from dataclasses import dataclass, field
 from typing import (
     ContextManager,
@@ -872,6 +873,9 @@ class Engine:
         self._condition_ok: Dict[Tuple[Term, Term], Pf] = {}
         self._condition_failed: set[Tuple[Term, Term, int]] = set()
         self._condition_stack: set[Tuple[Term, Term]] = set()
+        found = _ENGINES.get(self.bridge.logic)
+        if found is None or found() is None:
+            _ENGINES[self.bridge.logic] = weakref.ref(self)
 
     @property
     def logic(self) -> "LogicEnv":
@@ -1430,6 +1434,18 @@ class Engine:
 
     def get_sort_signature(self, symbol: str) -> Optional[SortSignature]:
         return self.sort_signatures.get(symbol)
+
+
+# The engine whose notation shows theorems of each kernel environment (the
+# first live engine of the family; derived engines share its notation).
+_ENGINES: "weakref.WeakKeyDictionary[LogicEnv, weakref.ref[Engine]]" = weakref.WeakKeyDictionary()
+
+
+def engine_for(logic: "LogicEnv") -> Optional[Engine]:
+    """An engine for the kernel environment ``logic``, if one is alive."""
+
+    found = _ENGINES.get(logic)
+    return found() if found is not None else None
 
 
 def make_engine(

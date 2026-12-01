@@ -4,10 +4,9 @@ Definitions: ``rev`` (naive reverse), ``itrev`` (accumulating reverse),
 ``nth(xs, n)`` (with a default for out-of-range indices), and ``snoc``.
 """
 
-from ..parse import parse_clause
 from ..syntax import S, TypeConst, TypeVar, V, append, cons, fn, nil, zero
 from ..theory import Theory, TheoryBuilder
-from ..theory import signature_engine
+from ..theory import parse_statement, signature_engine
 
 rev = fn("rev")
 itrev = fn("itrev")
@@ -53,5 +52,5 @@ def list_lib(name: str = "lib.list", version: str = "1.0.0") -> Theory:
     ])
     signatures = signature_engine(tb)
     for lemma_name, text, rewrite in LEMMAS:
-        tb.lemma(lemma_name, parse_clause(text, signatures), rewrite=rewrite, induction_depth=2)
+        tb.lemma(lemma_name, parse_statement(text, signatures), rewrite=rewrite, induction_depth=2)
     return tb.build()

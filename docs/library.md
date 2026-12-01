@@ -22,6 +22,7 @@ install_library(engine, "lib.list", "lang.assn")   # dependencies come first
 | `lib.state` | program states: `Map(Nat, Nat)` with `lookup` (default `0`) and `put`; `lookup-put-same`, `lookup-put-other` |
 | `lang.imp` | the IMP language and its semantics (below) |
 | `lang.assn` | assertions over IMP states, substitution, and the substitution lemma |
+| `lang.stack` | a stack machine and a compiler from IMP expressions, proved correct |
 
 ## IMP
 
@@ -58,6 +59,22 @@ with `holds(A, s)`. `subst_assn(A, x, a)` substitutes an expression for a
 program variable, and the substitution lemma
 `holds(subst_assn(A, x, a), s) = holds(A, put(s, x, eval_a(a, s)))` is proved
 by induction.
+
+## Compiler correctness (`lang.stack`)
+
+A stack machine with instructions `push(n)`, `load(x)`, `iadd`, `isub`, and
+`imul`. `run(code, stk, s)` runs a list of instructions on a stack of
+numbers, and `compile_a(a)` compiles an arithmetic expression to postfix
+code. Installing `lang.stack` proves
+
+```text
+run-append:      run(append(c1, c2), stk, s) = run(c2, run(c1, stk, s), s)
+compile-correct: run(compile_a(a), stk, s) = cons(eval_a(a, s), stk)
+```
+
+by induction (on `c1` and on `a`, with the stack generalized). A compiler
+with a bug, such as one that swaps the operands of `aminus`, fails to
+install. See `examples/prove_compiler_correctness.py`.
 
 ## Hoare logic (`fiddlehead.hoare`)
 
@@ -106,4 +123,8 @@ triple = verify(engine, atrue, seq(assign(x, anum(0)), loop), aeq(avar(x), anum(
 assert triple.theorem.axioms == frozenset()
 ```
 
-See `examples/verify_imp_programs.py`.
+`examples/verify_imp_programs.py` also verifies multiplication by repeated
+addition (`r = a * b`), the sum of `1..b` (`2r = b(b + 1)`), and division by
+repeated subtraction (`a = q * b + r /\ r < b`). The
+[Hoare logic tutorial](hoare-logic-tutorial.md) walks through the rules step
+by step.

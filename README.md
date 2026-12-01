@@ -17,8 +17,9 @@ Fiddlehead works with first-order terms and equality goals. It can:
 - load small theories with scoped rewrites and induction schemes
 - explain failed proofs: counterexamples, stuck goals, and suggested lemmas
   (which it can also prove for you with `speculate=1`)
-- verify small imperative programs with Hoare logic, using a library of
-  definitional theories ([`docs/library.md`](docs/library.md))
+- verify small imperative programs with Hoare logic, and a compiler from
+  expressions to a stack machine, using a library of definitional theories
+  ([`docs/library.md`](docs/library.md))
 - check every proof in a small LCF-style kernel ([`docs/kernel.md`](docs/kernel.md)):
   a successful proof is a kernel theorem that lists the axioms it depends on
 

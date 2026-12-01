@@ -1063,6 +1063,8 @@ class Engine:
         """Apply ``rule`` at ``subst``; ``instance`` (if given) is the rule's
         instantiated left-hand side, equal to ``term`` modulo commutativity."""
 
+        if not self._sorts_fit(subst):
+            return None
         if not _fully_bound(rule, subst):
             bound = self._bind_from_context(rule, subst)
             if bound is None:
@@ -1093,6 +1095,33 @@ class Engine:
             self.trace.add(term, new_term, rule)
         self._fired.append(rule)
         return new_term, proof
+
+    def _head_sort(self, term: Term) -> Optional[str]:
+        """The name of ``term``'s sort, if it is evident from a variable's
+        sort or a monomorphic result sort."""
+
+        if isinstance(term, Var):
+            return term.sort.split("[", 1)[0] if term.sort else None
+        assert isinstance(term, Fun)
+        signature = self.sort_signatures.get(term.symbol)
+        if signature is not None and isinstance(signature.result_sort, TypeConst):
+            return signature.result_sort.name
+        return None
+
+    def _sorts_fit(self, subst: Dict[Var, Term]) -> bool:
+        """Matching ignores sorts; reject a match that binds a variable of
+        one concrete sort to a term of another (the kernel would refuse to
+        instantiate the rule's theorem)."""
+
+        sorts = self.logic.sorts
+        for var, term in subst.items():
+            if var.sort is None:
+                continue
+            want = var.sort.split("[", 1)[0]
+            have = self._head_sort(term)
+            if have is not None and have != want and want in sorts and have in sorts:
+                return False
+        return True
 
     def _bind_from_context(
         self, rule: Rule, subst: Dict[Var, Term]

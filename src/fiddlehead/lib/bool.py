@@ -1,9 +1,8 @@
 """``lib.bool``: Boolean lemmas, and induction (case analysis) on Bool."""
 
-from ..parse import parse_clause
-from ..rewrite import InductionScheme, builtin_rules, make_engine
+from ..rewrite import InductionScheme
 from ..syntax import false, true
-from ..theory import Theory, TheoryBuilder
+from ..theory import Theory, TheoryBuilder, parse_statement, signature_engine
 
 LEMMAS = [
     ("and-comm", "and(a, b) = and(b, a)", False),
@@ -20,7 +19,7 @@ def bool_lib(name: str = "lib.bool", version: str = "1.0.0") -> Theory:
 
     tb = TheoryBuilder(name, version)
     tb.scheme(InductionScheme("bool", "Bool", (true, false), ()))
-    engine = make_engine(rules=builtin_rules())
+    signatures = signature_engine()
     for lemma_name, text, rewrite in LEMMAS:
-        tb.lemma(lemma_name, parse_clause(text, engine), rewrite=rewrite)
+        tb.lemma(lemma_name, parse_statement(text, signatures), rewrite=rewrite)
     return tb.build()

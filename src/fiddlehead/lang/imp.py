@@ -24,10 +24,9 @@ Meta-theorems proved here:
 from typing import Dict
 
 from ..logic import kernel as K
-from ..parse import parse_clause
 from ..rewrite import Engine
 from ..syntax import Const, Fun, Term, TypeConst, V, Var, add, and_, eq, false, fn, if_, mul, true
-from ..theory import Theory, TheoryBuilder, get_theorem_environment, signature_engine
+from ..theory import Theory, TheoryBuilder, get_theorem_environment, parse_statement, signature_engine
 from ..lib.state import STATE, lookup, put
 
 anum, avar, aplus, aminus, atimes = fn("anum"), fn("avar"), fn("aplus"), fn("aminus"), fn("atimes")
@@ -153,7 +152,7 @@ def imp_theory(name: str = "lang.imp", version: str = "1.0.0") -> Theory:
     signatures = signature_engine(tb)
     fuel = V("n", "Nat")
     for lemma_name, text in LEMMAS:
-        clause = parse_clause(text, signatures, vars={"n": fuel})
+        clause = parse_statement(text, signatures, vars={"n": fuel})
         tb.lemma(lemma_name, clause, var=fuel, rewrite=True)
     return tb.build()
 

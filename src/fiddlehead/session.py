@@ -27,6 +27,7 @@ from .proof import (
     Combine,
     _select_induction_scheme,
     _abstraction_back,
+    _contradiction,
     _format_clause as format_clause_text,
     _ih_rule,
     _sort_name,
@@ -374,15 +375,17 @@ class ProofSession:
         stage_nodes = [
             _new_node(f"stage-{name}", clause) for name, clause in stage_data
         ]
-        if clause_solved(simplified):
+        contradiction = None if clause_solved(simplified) else _contradiction(simplified, self.engine)
+        if clause_solved(simplified) or contradiction is not None:
             self._record(
                 "session-simp",
                 original,
-                note="discharged",
+                note="discharged" if contradiction is None else "contradictory assumptions",
                 solved=True,
                 children=stage_nodes + [_new_node("goal", simplified)],
             )
-            self._close_current(back(solved_theorem(self.engine)))
+            thm = solved_theorem(self.engine) if contradiction is None else contradiction()
+            self._close_current(back(thm))
             return
         self._record(
             "session-simp",

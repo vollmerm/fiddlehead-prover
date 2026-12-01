@@ -803,6 +803,20 @@ class TheoryBuilder:
         )
 
 
+def parse_statement(
+    text: str, engine: Engine, vars: Optional[Dict[str, Var]] = None
+) -> Clause:
+    """Parse a lemma statement in ``engine``'s private variable scope, so its
+    variables' sorts come from the statement alone and not from variables
+    declared elsewhere (``V("h", "Nat")`` in a script must not make a list
+    lemma Nat-specific)."""
+
+    from .parse import parse_clause
+
+    with engine.var_context():
+        return parse_clause(text, engine, vars=vars)
+
+
 def signature_engine(*sources: "Theory | TheoryBuilder") -> Engine:
     """An engine that knows the core theories' signatures and those of
     ``sources`` (no rules installed): for parsing lemma statements while

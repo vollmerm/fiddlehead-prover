@@ -10,9 +10,8 @@ theorem built on them is axiom-free. Multiplication gets associativity and
 commutativity normalization (justified by the proved lemmas), like ``add``.
 """
 
-from ..parse import parse_clause
 from ..syntax import S, V, fn, zero, true, false
-from ..theory import Theory, TheoryBuilder, signature_engine
+from ..theory import Theory, TheoryBuilder, parse_statement, signature_engine
 
 sub = fn("sub")
 leq = fn("leq")
@@ -58,6 +57,6 @@ def nat_lib(name: str = "lib.nat", version: str = "1.0.0") -> Theory:
     tb.define("lt", (["Nat", "Nat"], "Bool"), [(lt(x, y), leq(S(x), y), "lt-def")])
     signatures = signature_engine(tb)
     for lemma_name, text, rewrite in LEMMAS:
-        tb.lemma(lemma_name, parse_clause(text, signatures), rewrite=rewrite, induction_depth=2)
+        tb.lemma(lemma_name, parse_statement(text, signatures), rewrite=rewrite, induction_depth=2)
     tb.assoc_comm("mul")
     return tb.build()

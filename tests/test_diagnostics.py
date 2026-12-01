@@ -1,4 +1,4 @@
-"""Phase 3: diagnostics, declarations, parsing, connectives, and tactics."""
+"""Diagnostics, declarations, parsing, connectives, and tactics."""
 
 import pytest
 

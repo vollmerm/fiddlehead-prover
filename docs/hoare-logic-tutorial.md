@@ -1,331 +1,289 @@
 # Hoare logic tutorial for IMP programs
 
-This is a beginner-friendly walkthrough of how to encode and prove Hoare-style
-program properties in Fiddlehead, using:
+This tutorial walks through proving small imperative programs correct with
+Fiddlehead. It follows the example script
 
 - `examples/prove_hoare_while.py`
 
-The headline theorem in that example is:
+and uses the library described in [library.md](library.md). The headline
+theorem is
 
 ```text
-{x = 0} x := 1; if x < 2 then x := 2 else x := 3 {x = 2}
+{x = 0}  x := 1; if x <= 1 then x := 2 else x := 3  {x = 2}
 ```
+
+Every theorem in this tutorial is checked by the kernel and depends on **no
+axioms**. The language, its semantics, the assertion language, and the Hoare
+rules are all ordinary definitions and proved theorems.
 
 ---
 
 ## What you will learn
 
-By the end, you should understand how to:
-
-1. Represent programs, states, and assertions as terms.
-2. Encode execution semantics as rewrite rules.
-3. Encode Hoare judgments and assertion satisfaction.
-4. State proof goals as `Clause`s.
-5. Prove `hoare(pre, cmd, post, s) = true` by rewriting.
-
----
-
-## 1. Mental model: how Fiddlehead proves things
-
-Fiddlehead is a first-order rewriting prover. You define:
-
-- **terms** (`App`, `Const`, `V`)
-- **rules** (`Rule(lhs, rhs)`)
-- **goals** (`Clause(...)`)
-
-Then the engine repeatedly rewrites until goals simplify to `true`.
-
-For Hoare logic, you do not use a special tactic language. Instead, you embed
-Hoare concepts as terms and rules, then let rewriting prove them.
+1. How IMP programs, states, and assertions are represented as terms.
+2. How a fuel-indexed semantics lets the kernel accept "run this program" as
+   a definition.
+3. What a Hoare triple means as a kernel theorem.
+4. How to build a triple by hand from the Hoare rules.
+5. How `verify` does the same automatically, including for loops.
+6. How to prove facts about the semantics directly, by induction on fuel.
 
 ---
 
-## 2. Minimal setup
-
-In the example script:
+## 1. Setup
 
 ```python
-reset_var_interner()
+from fiddlehead import *
+from fiddlehead.hoare import hoare_logic
+from fiddlehead.lib import install_library
+from fiddlehead.vcg import verify
+
 engine = make_engine(rules=builtin_rules())
-install_theory(engine, nat_theory(), activate_scopes=True)
-install_theory(engine, map_theory(), activate_scopes=True)
+install_library(engine, "lang.assn")
+hl = hoare_logic(engine)
 ```
 
-This gives:
-
-- booleans/equality simplification (`builtin_rules`)
-- naturals (`0`, `S`, `add`, ...)
-- finite maps for state (`empty`, `put`, `get`, `some`, `none`)
+`install_library` installs `lang.assn` and everything it depends on
+(`lib.nat`, `lib.bool`, `lib.state`, `lang.imp`). Each library lemma is proved
+by the prover during installation. `hoare_logic(engine)` gives the Hoare rules
+for this engine.
 
 ---
 
-## 3. Representing IMP programs and expressions
+## 2. Programs and states
 
-The script builds IMP syntax constructors as helper lambdas:
-
-```python
-aconst = fn("aconst")
-avar = fn("avar")
-aadd = fn("aadd")
-
-bconst = fn("bconst")
-blt = fn("blt")
-
-assign = fn("assign")
-seq = fn("seq")
-if_cmd = fn("if_cmd")
-while_cmd = fn("while_cmd")
-```
-
-Interpreter functions:
-
-```python
-eval_a = fn("eval_a")
-eval_b = fn("eval_b")
-exec_cmd = fn("exec")
-```
-
----
-
-## 4. Sorts and signatures (important for beginners)
-
-Fiddlehead is typed. Every symbol you introduce should have a sort signature.
-
-Examples from the script:
-
-```python
-register_sort_signature(engine, "assign", SortSignature((a, TypeConst("AExp")), TypeConst("Com")))
-register_sort_signature(engine, "exec", SortSignature((TypeConst("Com"), TypeConst("Map", (k, v))), TypeConst("Map", (k, v))))
-register_sort_signature(engine, "hoare", SortSignature((TypeConst("Assert"), TypeConst("Com"), TypeConst("Assert"), TypeConst("Map", (k, v))), TypeConst("Bool")))
-```
-
-If you forget a signature, proof normalization fails early with a type error.
-
----
-
-## 5. Encoding IMP execution semantics
-
-The script adds rewrite rules for the interpreter, for example:
-
-```python
-Rule(exec_cmd(skip, s), s)
-Rule(exec_cmd(assign(x, e), s), put(s, x, eval_a(e, s)))
-Rule(exec_cmd(seq(c1, c2), s), exec_cmd(c2, exec_cmd(c1, s)))
-Rule(exec_cmd(if_cmd(b, c1, c2), s), if(eval_b(b, s), exec_cmd(c1, s), exec_cmd(c2, s)))
-```
-
-The `while` rule is encoded by one-step unfold:
-
-```python
-Rule(
-    exec_cmd(while_cmd(b, c), s),
-    if(eval_b(b, s), exec_cmd(while_cmd(b, c), exec_cmd(c, s)), s),
-)
-```
-
-These rules are *asserted*, not defined. The kernel only accepts
-structurally recursive definitions, and this `while` unfolding is not one:
-it does not terminate in general. Each rule is therefore an axiom, and every
-theorem lists the rules it relied on in `result.theorem.axioms` (or
-`session.theorem.axioms`). A fuel-indexed semantics that the kernel can
-accept as a definition is planned.
-
----
-
-## 6. Encoding Hoare logic in terms
-
-### 6.1 Assertion terms
-
-```python
-bassn = fn("bassn")  # Bool expression lifted to assertion
-and_a = fn("and_a")  # conjunction
-not_a = fn("not_a")  # negation
-aeq = fn("aeq")  # x = n
-holds = fn("holds")  # assertion satisfaction
-```
-
-### 6.2 Hoare judgment term
-
-```python
-hoare = fn("hoare")
-```
-
-### 6.3 Hoare/Assertion semantics rules
-
-```python
-Rule(holds(and_a(p, q), s), and(holds(p, s), holds(q, s)))
-Rule(holds(not_a(p), s), not(holds(p, s)))
-Rule(holds(bassn(b), s), eval_b(b, s))
-Rule(holds(aeq(x, n), s), eq(get(s, x), some(n)))
-
-Rule(hoare(p, c, q, s), if(holds(p, s), holds(q, exec_cmd(c, s)), true))
-```
-
-This means a Hoare theorem is proved by showing this reduces to `true`.
-
----
-
-## 7. The worked theorem
-
-Theorem:
+IMP syntax is three datatypes:
 
 ```text
-{x=0} x:=1; if x<2 then x:=2 else x:=3 {x=2}
+AExp ::= anum(n) | avar(x) | aplus(a, a) | aminus(a, a) | atimes(a, a)
+BExp ::= btrue | bfalse | bnot(b) | band(b, b) | ble(a, a) | beq(a, a)
+Com  ::= skip | assign(x, a) | seq(c, c) | cif(b, c, c) | cwhile(b, c)
 ```
 
-The script encodes:
+Program variables are numbers: `avar(0)` is the first variable, `avar(S(0))`
+the second, and so on. A state is a map from variable numbers to values,
+built from `empty` and `put(s, x, v)`. `lookup(s, x)` reads a variable and
+defaults to `0`.
+
+The example names its variable and constants:
 
 ```python
-pre = aeq(x_id, zero)
-cmd = seq(
-    assign(x_id, aconst(one)),
-    if_cmd(
-        blt(avar(x_id), aconst(two)),
-        assign(x_id, aconst(two)),
-        assign(x_id, aconst(succ(two))),
-    ),
-)
-post = aeq(x_id, two)
-state0 = put(empty, x_id, zero)
+x = num(0)
+one, two, three = anum(num(1)), anum(num(2)), anum(num(3))
+program = seq(assign(x, one), cif(ble(avar(x), one), assign(x, two), assign(x, three)))
 ```
-
-Goal:
-
-```python
-Clause((), eq(hoare(pre, cmd, post, state0), true), ())
-```
-
-Intuition:
-
-1. precondition says `x=0` in `state0`
-2. first assignment sets `x=1`
-3. guard `x<2` is true, so then-branch runs
-4. then-branch sets `x=2`
-5. postcondition `x=2` holds
 
 ---
 
-## 8. How the proof is executed
+## 3. Running programs: fuel
 
-The script uses:
+A `while` loop may run forever, so "the state after running `c`" is not a
+total function. The kernel only accepts definitions that are structurally
+recursive (and therefore total). IMP's semantics therefore takes an extra
+argument, **fuel**, which bounds the number of steps:
 
-```python
-result = prove(goal, engine, depth=...)
+- `exec_s(n, c, s)` is the state after running `c` from `s` with `n` fuel
+- `halts(n, c, s)` is `true` if `n` was enough fuel for `c` to finish
+
+Both recurse on `n`, so the kernel accepts them as definitions. For example,
+the `while` equations are
+
+```text
+exec_s(S(n), cwhile(b, c), s) = if(eval_b(b, s), exec_s(n, cwhile(b, c), exec_s(n, c, s)), s)
+halts(S(n), cwhile(b, c), s)  = if(eval_b(b, s), and(halts(n, c, s), halts(n, cwhile(b, c), exec_s(n, c, s))), true)
 ```
 
-For this Hoare theorem, the helper prints whether the Hoare judgment simplified
-to `true`.
-
-If a goal fails, print:
+`exec(n, c, s)` packages the two as an option:
 
 ```python
-engine.normalize(goal.goal)
+normalize(exec_(num(5), program, start), engine)   # some(put(put(put(empty, 0, 0), 0, S(0)), 0, S(S(0))))
+normalize(exec_(num(1), program, start), engine)   # none: one step of fuel is not enough
 ```
 
-to see where rewriting got stuck.
+Two facts make fuel harmless. They are proved in `lang.imp`:
+
+- **monotonicity** (`exec-mono`): extra fuel does not change a run that
+  already finished;
+- **determinism** (`determinism(engine)`): two finished runs of the same
+  program from the same state end in the same state, whatever their fuel.
 
 ---
 
-## 9. Manual Hoare proofs with `ProofSession`
+## 4. Assertions and triples
 
-The tutorial example also shows the same Hoare theorem proved step by step with
-`ProofSession`. This is useful when you want to see each rewrite explicitly
-instead of letting `prove(...)` do everything at once.
+Pre- and postconditions are terms of the assertion datatype `Assn`:
 
-Start by creating a session and activating the Hoare theory scope:
-
-```python
-session = ProofSession(theorem_10_goal, engine)
-session.activate_scope("imp_def")
+```text
+Assn ::= atrue | afalse | aand(A, A) | anot(A) | aimp(A, A)
+       | abool(b) | aleq(a, a) | aeq(a, a)
 ```
 
-Then rewrite the Hoare judgment into its semantic form:
+`holds(A, s)` evaluates an assertion in a state. Assertions can mention
+*logical* variables such as `anum(a)` for a Nat variable `a`, which stand for
+arbitrary values.
+
+A triple `{P} c {Q}` is the kernel theorem
+
+```text
+halts(n, c, s) = true, holds(P, s) = true |- holds(Q, exec_s(n, c, s)) = true
+```
+
+for arbitrary fuel `n` and state `s`. This is **partial correctness**: if `c`
+finishes from a state satisfying `P`, the final state satisfies `Q`. The
+`Triple` class holds `pre`, `cmd`, `post`, and this theorem, and it refuses a
+theorem with a different conclusion or extra hypotheses.
+
+---
+
+## 5. The Hoare rules
+
+Each rule is a theorem proved once per engine and then reused. Applying a
+rule instantiates that theorem and plugs in the premise triples with the
+kernel's `cut`, so a rule cannot be misapplied: a bad application fails, it
+does not produce a wrong triple.
 
 ```python
-session.rewrite_first("hoare_semantics")
-session.rewrite_first("holds_aeq")
+hl.skip(Q)                          # {Q} skip {Q}
+hl.assign(Q, x, a)                  # {subst_assn(Q, x, a)} x := a {Q}
+hl.seq(t1, t2)                      # {P} c1 {Q}, {Q} c2 {R}  ==>  {P} c1; c2 {R}
+hl.if_(b, P, t_then, t_else)        # {P /\ b} c1 {Q}, {P /\ ~b} c2 {Q}  ==>  {P} if b c1 c2 {Q}
+hl.while_(b, t_body)                # {I /\ b} c {I}  ==>  {I} while b c {I /\ ~b}
+hl.consequence(t, pre=P2, post=Q2)  # proves P2 ==> P and Q ==> Q2
+```
+
+The assignment rule's precondition is `subst_assn(Q, x, a)`: `Q` with the
+expression `a` substituted for the variable `x`. It is correct because of
+the substitution lemma `holds-subst` in `lang.assn`:
+
+```text
+holds(subst_assn(A, x, a), s) = holds(A, put(s, x, eval_a(a, s)))
+```
+
+`consequence` calls the prover to establish the implications between
+assertions (the *verification conditions*).
+
+---
+
+## 6. The headline triple, by hand
+
+Work backwards from the postcondition `x = 2`. Between the two commands,
+`x = 1` holds:
+
+```python
+pre, post = aeq(avar(x), anum(zero)), aeq(avar(x), two)
+middle = aeq(avar(x), one)
+cond = ble(avar(x), one)
+```
+
+Each branch of the `if` is an assignment. The assignment rule gives a
+precondition of its own, which `consequence` strengthens to what `if_`
+expects:
+
+```python
+then = hl.consequence(hl.assign(post, x, two), pre=aand(middle, abool(cond)))
+orelse = hl.consequence(hl.assign(post, x, three), pre=aand(middle, anot(abool(cond))))
+branch = hl.if_(cond, middle, then, orelse)
+```
+
+The `else` branch needs `x = 1 /\ ~(x <= 1) ==> 3 = 2`. Its premise is
+contradictory, and the prover finds that.
+
+Finally the first assignment, sequencing, and the precondition:
+
+```python
+first = hl.assign(middle, x, one)
+triple = hl.consequence(hl.seq(first, branch), pre=pre)
+assert triple.theorem.axioms == frozenset()
+```
+
+---
+
+## 7. The same, automatically: `verify`
+
+`verify(engine, pre, cmd, post, invariants)` does the backwards reasoning
+itself. It computes weakest preconditions, proves the verification
+conditions, and assembles the triple:
+
+```python
+triple = verify(engine, pre, program, post)
+```
+
+Loops need an **invariant**: an assertion that holds before the loop and is
+preserved by the body. `invariants` maps each `cwhile` term to its
+invariant:
+
+```python
+loop = cwhile(ble(avar(x), anum(zero)), assign(x, aplus(avar(x), one)))
+verify(engine, pre, loop, aeq(avar(x), one), {loop: aleq(avar(x), one)})
+```
+
+For this loop `verify` proves three conditions:
+
+1. `x = 0 ==> x <= 1` (the invariant holds initially)
+2. `x <= 1 /\ x <= 0 ==> x + 1 <= 1` (the body preserves it)
+3. `x <= 1 /\ ~(x <= 0) ==> x = 1` (on exit, the postcondition holds)
+
+The third needs case analysis on the value of `x`, which the prover does on
+its own.
+
+Larger programs work the same way. `examples/verify_imp_programs.py`
+verifies multiplication by repeated addition, the sum `1 + ... + b`, and
+division by repeated subtraction (`a = q * b + r` with `r < b`).
+
+---
+
+## 8. When verification fails
+
+If a condition cannot be proved, `verify` raises `HoareError` with the
+prover's failure report. With the postcondition `x = 3`:
+
+```text
+Could not prove the verification condition aeq(avar(0), anum(0)) ==> ...
+Proof failed: the goal is false: hl_s = empty
+Counterexample: hl_s = empty
+```
+
+The counterexample is a starting state from which the program ends in a
+state that violates the postcondition.
+
+---
+
+## 9. Proving facts about the semantics
+
+Not every property is a triple. Facts about `exec_s` itself are proved by
+induction on fuel. For example, a loop whose body is `skip` never changes
+the state:
+
+```python
+n = V("n", "Nat")
+goal = parse("halts(n, cwhile(b, skip), s) = true |- exec_s(n, cwhile(b, skip), s) = s",
+             engine, vars={"n": n})
+prove(goal, engine, var=n)
+```
+
+The same proof can be done step by step with a `ProofSession`:
+
+```python
+session = ProofSession(goal, engine)
+session.induct(n)
+session.simp()                    # base case: halts(0, ...) = false contradicts H0
+session.simp()                    # step case: unfold exec_s and halts at S(n_S_0)
+session.cases(V("n_S_0", "Nat"))  # exec_s(n_S_0, skip, s) needs the shape of n_S_0
 session.simp()
-```
-
-For the sequence-and-conditional example, that is enough to discharge the
-goal:
-
-```python
-theorem_10_ok = session.qed()
-```
-
-The same pattern works for the other manual proofs in the script:
-
-```python
-session = ProofSession(while_blt_goal, engine)
-session.activate_scope("imp_def")
-session.rewrite_first("exec_while")
 session.simp()
 session.qed()
 ```
 
-For the one-step while-loop example, you rewrite `exec_while`, simplify the
-result, then repeat the same rewrite/simplify cycle until the loop condition
-reduces to `false`.
-
-The key idea is that manual proofs follow the same semantic rules as the
-automated proof, but you control the order of rewriting and simplification.
+`session.show()` prints the current goal at any point. The step case's
+induction hypothesis is generalized over `b` and `s`, so it applies to the
+state after the loop body as well as the starting state.
 
 ---
 
-## 10. A more interesting inductive theorem
-
-The final theorem in the example is no longer a one-step Hoare proof. It shows
-how to reason inductively about a recursive IMP command:
-
-```text
-get(exec(repeat_set(m, n), put(s, x=m)), x) = some(m)
-```
-
-The recursive command is defined so that:
-
-```python
-repeat_set(m, 0) = skip
-repeat_set(m, S(n)) = seq(assign(x, aconst(m)), repeat_set(m, n))
-```
-
-The theorem is stated through `get` rather than as an equation between states.
-States are free `put`-terms, so running the loop produces
-`put(put(s, x, m), x, m)`, which is not literally the same term as
-`put(s, x, m)`. Observing the state through `get` is what we actually care
-about.
-
-The proof needs unfolding and a *generalized* induction hypothesis. In the
-step case, the recursive call runs on the state `put(put(s, x, m), x, m)`, not
-on `s`. So the IH has to hold for every starting state. The induction does
-this automatically: `s` occurs only in the goal (no assumption constrains it),
-so it is generalized in the IH. `IH.0` is then a rewrite rule in which `s` is a
-pattern variable while `n_ih` stays fixed.
-
-```python
-session = ProofSession(theorem_14_goal, engine)
-session.activate_scope("imp_def")
-session.induct(n)
-session.simp()                          # base case: repeat_set(m, 0) = skip
-
-session.rewrite_first("def-repeat_set.1")
-session.simp()                          # step case, using IH.0 at s := put(s, x, m)
-```
-
-Variables that *do* appear in an assumption are not generalized: the IH only
-talks about the same fixed values. Assumptions that mention the induction
-variable become conditions of the IH, which must be re-established for the
-recursive argument before the IH can fire.
-
-This is the kind of theorem that benefits from the stronger simplification and
-induction handling in the prover core.
-
----
-
-## 13. Run the tutorial example
+## 10. Run the example
 
 ```bash
 python examples/prove_hoare_while.py
 ```
 
-You should see all theorems proved.
+Every section prints `axioms: none`.

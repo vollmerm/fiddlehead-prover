@@ -5,10 +5,9 @@ A state is a ``Map(Nat, Nat)`` from ``core.map`` (variables are numbered);
 (the map constructor) updates it.
 """
 
-from ..parse import parse_clause
 from ..syntax import TypeConst, V, eq, fn, if_, zero, Const
 from ..theory import Theory, TheoryBuilder
-from ..theory import signature_engine
+from ..theory import parse_statement, signature_engine
 
 lookup = fn("lookup")
 put = fn("put")
@@ -32,5 +31,5 @@ def state_lib(name: str = "lib.state", version: str = "1.0.0") -> Theory:
     ])
     signatures = signature_engine(tb)
     for lemma_name, text, rewrite in LEMMAS:
-        tb.lemma(lemma_name, parse_clause(text, signatures), rewrite=rewrite)
+        tb.lemma(lemma_name, parse_statement(text, signatures), rewrite=rewrite)
     return tb.build()

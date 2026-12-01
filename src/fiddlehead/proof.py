@@ -18,7 +18,7 @@ hypotheses.
 
 from dataclasses import dataclass, field, replace
 import os
-from typing import TYPE_CHECKING, Callable, Dict, FrozenSet, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Container, Dict, FrozenSet, Optional, Sequence, Tuple
 
 from .certify import Pf, ReplayError, force, sym as pf_sym, trans as pf_trans
 from .logic import kernel as K
@@ -417,9 +417,10 @@ def case_split_step(
     return stripped, combine
 
 
-def _blocked_on(pattern: Term, term: Term) -> Optional[set[Var]]:
-    """Variables of ``term`` sitting where ``pattern`` has a constructor:
-    instantiating them could make ``pattern`` match. ``None`` on a clash."""
+def _blocked_on(pattern: Term, term: Term, constructors: Container[str]) -> Optional[set[Term]]:
+    """Subterms of ``term`` sitting where ``pattern`` has a constructor but
+    ``term`` has a variable or a non-constructor term: instantiating them
+    could make ``pattern`` match. ``None`` on a constructor clash."""
 
     if isinstance(pattern, Var):
         return set()
@@ -427,42 +428,81 @@ def _blocked_on(pattern: Term, term: Term) -> Optional[set[Var]]:
     if isinstance(term, Var):
         return {term}
     assert isinstance(term, Fun)
+    if term.symbol not in constructors and pattern.symbol in constructors:
+        return {term}
     if pattern.symbol != term.symbol or len(pattern.args) != len(term.args):
         return None
-    out: set[Var] = set()
+    out: set[Term] = set()
     for p, t in zip(pattern.args, term.args):
-        found = _blocked_on(p, t)
+        found = _blocked_on(p, t, constructors)
         if found is None:
             return None
         out |= found
     return out
 
 
-def _blocked_vars(clause: Clause, engine: Engine) -> list[Var]:
-    """Variables that block a definitional rule (goal first, then
-    assumptions), in order of first occurrence."""
+def _blocked_terms(clause: Clause, engine: Engine) -> list[Term]:
+    """Variables, then stuck non-constructor terms, that block a
+    definitional rule (goal first, then assumptions), each group in order
+    of first occurrence."""
 
     defined = engine.logic.definitions
+    constructors = engine.logic.constructors
     terms: list[Term] = [clause.goal]
     for left, right in clause.assumptions:
         terms.extend((left, right))
-    out: list[Var] = []
+    found: list[Term] = []
     for term in terms:
         for sub in _subterms(term):
             if not (isinstance(sub, Fun) and sub.symbol in defined):
                 continue
             rules = engine.index.get(sub)
-            if any(match_rule(rule, sub) is not None for rule in rules):
+            # A conditional rule may match without firing (``leq-total``
+            # matches every ``leq`` term), so only unconditional ones count.
+            if any(not rule.conditions and match_rule(rule, sub) is not None for rule in rules):
                 continue
             for rule in rules:
                 if not (isinstance(rule.lhs, Fun) and rule.lhs.symbol == sub.symbol):
                     continue
-                blocked = _blocked_on(rule.lhs, sub)
-                if blocked:
-                    for var in sorted(blocked, key=lambda v: v.name):
-                        if var not in out:
-                            out.append(var)
-    return out
+                blocked = _blocked_on(rule.lhs, sub, constructors)
+                for item in sorted(blocked or (), key=str):
+                    if item not in found:
+                        found.append(item)
+    return [t for t in found if isinstance(t, Var)] + [t for t in found if isinstance(t, Fun)]
+
+
+def _abstract_term(clause: Clause, term: Term, var: Var) -> Clause:
+    """``clause`` with every occurrence of ``term`` replaced by ``var``."""
+
+    def swap(pairs: Tuple[Tuple[Term, Term], ...]) -> Tuple[Tuple[Term, Term], ...]:
+        return tuple((_subst_term(l, term, var), _subst_term(r, term, var)) for l, r in pairs)
+
+    return replace(
+        clause,
+        assumptions=swap(clause.assumptions),
+        goal=_subst_term(clause.goal, term, var),
+        disequalities=swap(clause.disequalities),
+    )
+
+
+def case_analysis_step(
+    clause: Clause, target: Term, engine: Engine
+) -> Optional[Tuple[list[Clause], Combine]]:
+    """Case analysis on a blocking variable or term. A term is first
+    generalized to a fresh variable (and instantiated back afterwards)."""
+
+    if isinstance(target, Var):
+        return case_split_step(clause, target, engine)
+    from .generalize import _fresh_var_for_term
+
+    var = _fresh_var_for_term(target, engine)
+    if var.sort is None:
+        return None
+    cases = case_split_step(_abstract_term(clause, target, var), var, engine)
+    if cases is None:
+        return None
+    branches, combine = cases
+    return branches, lambda thms: K.inst(combine(thms), {var: target})
 
 
 def induction_branches(clause: Clause, var: Var, engine: Engine) -> list[Clause]:
@@ -1732,14 +1772,15 @@ def _waterfall_node(
     )
 
     if (chosen_var is None or induction_depth <= 0) and case_budget > 0:
-        # No induction here: try case analysis on a variable that blocks a
-        # definition from unfolding (e.g. z in leq(S(x), z)).
-        for blocked in _blocked_vars(simplified, engine)[:2]:
-            cases = case_split_step(simplified, blocked, engine)
+        # No induction here: try case analysis on a variable or stuck term
+        # that blocks a definition from unfolding (z in leq(S(x), z), or
+        # lookup(s, x) in leq(lookup(s, x), 0)).
+        for blocked in _blocked_terms(simplified, engine)[:2]:
+            cases = case_analysis_step(simplified, blocked, engine)
             if cases is None:
                 continue
             case_goals, case_combine = cases
-            case_node = _new_node("waterfall-cases", simplified, note=f"var={blocked.name}")
+            case_node = _new_node("waterfall-cases", simplified, note=f"on={blocked}")
             if proof_node is not None:
                 proof_node.children.append(case_node)
             split_thms: list[K.Theorem] = []

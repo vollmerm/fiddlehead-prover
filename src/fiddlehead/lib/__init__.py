@@ -21,6 +21,7 @@ def _registry() -> Dict[str, Tuple[Tuple[str, ...], Callable[[], Optional[Theory
     from .state import state_lib
     from ..lang.assertions import assertion_theory
     from ..lang.imp import imp_theory
+    from ..lang.stack import stack_theory
 
     return {
         "core.nat": ((), nat_theory),
@@ -32,6 +33,7 @@ def _registry() -> Dict[str, Tuple[Tuple[str, ...], Callable[[], Optional[Theory
         "lib.state": (("lib.nat", "core.map"), state_lib),
         "lang.imp": (("lib.nat", "lib.state", "lib.bool"), imp_theory),
         "lang.assn": (("lang.imp",), assertion_theory),
+        "lang.stack": (("lang.imp", "lib.list"), stack_theory),
         "lang.hoare": (("lang.assn",), lambda: None),
     }
 

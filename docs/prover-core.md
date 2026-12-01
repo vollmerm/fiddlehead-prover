@@ -203,13 +203,17 @@ literals: `and(a, b) = true` gives `a = true` and `b = true`;
 assumption using the others, so a case split's `c = true` can reduce an
 assumption `if(c, x, y) = true`. When induction is not available (inside an
 induction step, say), the waterfall tries case analysis on a variable that
-blocks a definition from unfolding, such as `z` in `leq(S(x), z)`. It does
-this at most twice along a path.
+blocks a definition from unfolding, such as `z` in `leq(S(x), z)`. A stuck
+term in such a position, such as `lookup(s, x)` in `leq(lookup(s, x), 0)`,
+is first generalized to a fresh variable. It does this at most twice along
+a path.
 
 Rule application matches modulo commutativity of `add`/`mul` when plain
 matching fails (the swap is a kernel AC step). It also binds variables that
 occur only in a rule's conditions by matching those conditions against the
-assumptions, as for the IH of `leq-trans`.
+assumptions, as for the IH of `leq-trans`. Matching itself ignores sorts, so a
+match that binds a variable of one concrete sort to a term of another is
+discarded before the rule fires.
 
 Goals can be written as text with `parse("x = 0 ==> add(x, y) = y", engine)`
 (see the public API guide); `==>`, `/\`, `\/` and `~` build the connectives.

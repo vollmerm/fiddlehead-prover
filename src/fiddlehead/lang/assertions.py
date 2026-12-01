@@ -14,10 +14,9 @@ heart of the assignment rule::
     holds(subst_assn(A, x, a), s) = holds(A, put(s, x, eval_a(a, s)))
 """
 
-from ..parse import parse_clause
 from ..rewrite import term_vars
 from ..syntax import Const, Fun, V, and_, eq, fn, false, if_, implies, not_, true
-from ..theory import Theory, TheoryBuilder, signature_engine
+from ..theory import Theory, TheoryBuilder, parse_statement, signature_engine
 from ..lib.state import STATE, lookup
 from .imp import aminus, anum, aplus, atimes, avar, band, beq, ble, bnot, eval_a, eval_b
 
@@ -95,7 +94,7 @@ def assertion_theory(name: str = "lang.assn", version: str = "1.0.0") -> Theory:
     ], precedence=16)
     signatures = signature_engine(imp_theory(), tb)
     for lemma_name, text, var_name in LEMMAS:
-        clause = parse_clause(text, signatures)
+        clause = parse_statement(text, signatures)
         var = next(v for v in term_vars(clause.goal) if v.name == var_name)
         tb.lemma(lemma_name, clause, var=var, rewrite=True)
     return tb.build()

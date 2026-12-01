@@ -20,8 +20,10 @@ if str(SRC) not in sys.path:
 
 from fiddlehead import *
 from fiddlehead.hoare import HoareError
-from fiddlehead.lang.assertions import aand, aeq, aleq, atrue
-from fiddlehead.lang.imp import anum, aplus, assign, avar, beq, ble, bnot, cif, cwhile, exec_, seq
+from fiddlehead.lang.assertions import aand, aeq, aleq, anot, atrue
+from fiddlehead.lang.imp import (
+    aminus, anum, aplus, assign, atimes, avar, beq, ble, bnot, cif, cwhile, exec_, seq,
+)
 from fiddlehead.lib import install_library
 from fiddlehead.vcg import verify
 
@@ -68,6 +70,46 @@ def main() -> None:
     triple = verify(engine, atrue, count, aeq(avar(x), anum(a)), {loop: atrue})
     print(f"{{true}} x := 0; while x != a do x := x + 1 {{x = a}}  axioms: {sorted(triple.theorem.axioms) or 'none'}")
     assert triple.theorem.axioms == frozenset()
+
+    r, i, q = num(2), num(3), num(4)
+    one = anum(num(1))
+
+    print("\n=== Multiplication by repeated addition ===")
+    loop = cwhile(
+        bnot(beq(avar(i), anum(b))),
+        seq(assign(r, aplus(avar(r), anum(a))), assign(i, aplus(avar(i), one))),
+    )
+    program = seq(assign(r, anum(zero)), seq(assign(i, anum(zero)), loop))
+    invariant = aeq(avar(r), atimes(avar(i), anum(a)))
+    triple = verify(engine, atrue, program, aeq(avar(r), atimes(anum(a), anum(b))), {loop: invariant})
+    print(f"{{true}} r := 0; i := 0; while i != b do (r := r + a; i := i + 1) {{r = a * b}}"
+          f"  axioms: {sorted(triple.theorem.axioms) or 'none'}")
+
+    print("\n=== Sum of 1..b ===")
+    loop = cwhile(
+        bnot(beq(avar(i), anum(b))),
+        seq(assign(i, aplus(avar(i), one)), assign(r, aplus(avar(r), avar(i)))),
+    )
+    program = seq(assign(r, anum(zero)), seq(assign(i, anum(zero)), loop))
+    invariant = aeq(aplus(avar(r), avar(r)), atimes(avar(i), aplus(avar(i), one)))
+    post = aeq(aplus(avar(r), avar(r)), atimes(anum(b), aplus(anum(b), one)))
+    triple = verify(engine, atrue, program, post, {loop: invariant})
+    print(f"{{true}} r := 0; i := 0; while i != b do (i := i + 1; r := r + i) {{2r = b(b + 1)}}"
+          f"  axioms: {sorted(triple.theorem.axioms) or 'none'}")
+
+    print("\n=== Division by repeated subtraction ===")
+    loop = cwhile(
+        ble(anum(b), avar(r)),
+        seq(assign(r, aminus(avar(r), anum(b))), assign(q, aplus(avar(q), one))),
+    )
+    program = seq(assign(q, anum(zero)), seq(assign(r, anum(a)), loop))
+    divides = aeq(anum(a), aplus(atimes(avar(q), anum(b)), avar(r)))
+    invariant = aand(aleq(one, anum(b)), divides)
+    triple = verify(
+        engine, aleq(one, anum(b)), program, aand(divides, anot(aleq(anum(b), avar(r)))), {loop: invariant}
+    )
+    print(f"{{1 <= b}} q := 0; r := a; while b <= r do (r := r - b; q := q + 1) {{a = q * b + r /\\ r < b}}"
+          f"  axioms: {sorted(triple.theorem.axioms) or 'none'}")
 
     print("\n=== A wrong specification is rejected ===")
     try:

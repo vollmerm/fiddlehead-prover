@@ -31,7 +31,7 @@ from .logic import kernel as K
 from .logic.formula import Eqn, Hyp, Sequent
 from .proof import Clause, ProofResult, _ih_rule, prove, render_failure
 from .rewrite import Engine
-from .syntax import App, Term, V, Var, false, true
+from .syntax import App, Fun, Term, V, Var, false, true
 from .theory import get_theorem_environment
 
 FUEL = V("hoare_n", "Nat")
@@ -71,7 +71,7 @@ class HoareError(ValueError):
 
     def __init__(self, message: str, result: Optional[ProofResult] = None) -> None:
         if result is not None:
-            message = f"{message}\n{render_failure(result)}"
+            message = f"{message}\n\nProver report:\n{render_failure(result)}"
         super().__init__(message)
         self.result = result
 
@@ -269,8 +269,47 @@ class HoareLogic:
         options.setdefault("induction_depth", 1)
         result = prove(clause, self.engine, **options)
         if not result or result.theorem is None:
-            raise HoareError(f"Could not prove the verification condition {stronger} ==> {weaker}.", result)
+            raise HoareError(self._vc_failure(stronger, weaker, result), result)
         return result.theorem
+
+    # -- display ------------------------------------------------------------------
+
+    def format(self, term: Term, sort: Optional[str] = None, unicode: bool = False) -> str:
+        """``term`` in the engine's notation (``sort``: ``"Assn"``, ``"Com"``)."""
+
+        from .notation import Formatter
+
+        return Formatter(self.engine, unicode).term(term, sort)
+
+    def show(self, triple: Triple, unicode: bool = False) -> str:
+        """``{pre} cmd {post}`` in the engine's notation."""
+
+        pre = self.format(triple.pre, "Assn", unicode)
+        cmd = self.format(triple.cmd, "Com", unicode)
+        post = self.format(triple.post, "Assn", unicode)
+        return f"{{{pre}}} {cmd} {{{post}}}"
+
+    def _vc_failure(self, stronger: Term, weaker: Term, result: ProofResult) -> str:
+        """The failed condition, with its substitutions carried out, and the
+        counterexample's state as program-variable values."""
+
+        left, right = self.engine.normalize(stronger), self.engine.normalize(weaker)
+        lines = [
+            "Could not prove the verification condition",
+            f"  {self.format(left, 'Assn')}  ==>  {self.format(right, 'Assn')}",
+        ]
+        mentioned = _program_variables_in(left) | _program_variables_in(right)
+        example = result.counterexample
+        if example is not None:
+            values = []
+            for var, value in example.assignment:
+                if var == _S:
+                    values.extend(_state_values(value, self.engine, mentioned))
+                else:
+                    values.append(f"{var.name} = {self.format(value)}")
+            if values:
+                lines.append(f"It is false when {', '.join(values)}.")
+        return "\n".join(lines)
 
     def consequence(
         self,
@@ -296,6 +335,43 @@ class HoareLogic:
             hyp = Hyp.plain(Eqn(holds(triple.post, final), true))
             thm = K.cut(vc, hyp, thm) if hyp in vc.hyps else vc
         return Triple(new_pre, triple.cmd, new_post, thm)
+
+
+def _program_variables_in(term: Term) -> set[int]:
+    """The numbers of the program variables (``avar(n)``) in ``term``."""
+
+    from .notation import numeral_value
+
+    if not isinstance(term, Fun):
+        return set()
+    if term.symbol == "avar" and len(term.args) == 1:
+        number = numeral_value(term.args[0])
+        return {number} if number is not None else set()
+    out: set[int] = set()
+    for arg in term.args:
+        out |= _program_variables_in(arg)
+    return out
+
+
+def _state_values(state: Term, engine: Engine, mentioned: set[int]) -> list[str]:
+    """The values of the ``mentioned`` program variables in a state such as
+    ``put(put(empty, 0, 1), 1, 2)``, by name (unset variables are 0)."""
+
+    from .notation import notation_table, numeral_value
+
+    table = notation_table(engine)
+    numbers: Dict[int, str] = {}
+    while isinstance(state, Fun) and state.symbol == "put" and len(state.args) == 3:
+        state, key, value = state.args
+        number = numeral_value(key)
+        if number is not None:
+            shown = numeral_value(value)
+            numbers.setdefault(number, str(shown) if shown is not None else str(value))
+    out = []
+    for number in sorted(mentioned):
+        name = table.program_variable_name(number) or f"avar({number})"
+        out.append(f"{name} = {numbers.get(number, '0')}")
+    return out
 
 
 def _binding_for(hyp: Hyp) -> tuple[Var, ...]:

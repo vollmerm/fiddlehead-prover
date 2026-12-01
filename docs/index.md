@@ -44,6 +44,7 @@ pip install -e .
 - [Public API Guide](public-api.md)
 - [The Trusted Kernel](kernel.md)
 - [The Library: theories, IMP, and Hoare logic](library.md)
+- [Notation: writing and reading terms](notation.md)
 - [Integer Arithmetic Tutorial](integer-theory.md)
 - [Hoare Logic Tutorial](hoare-logic-tutorial.md)
 - `examples/` directory for larger proof scripts

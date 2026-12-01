@@ -45,6 +45,7 @@ from .certify import (
     trans as pf_trans,
 )
 from .logic.formula import Eqn, Hyp
+from .notation import NotationTable, builtin_notations
 from .trace import ProofNode, ProofTrace, Trace, _new_node, render_proof_trace
 from .validation import (
     SortSignature,
@@ -848,6 +849,9 @@ class Engine:
     theory: TheoremEnvironment | None = None
     bridge: KernelBridge = field(default_factory=KernelBridge)
     validate_rules: bool = field(default=True, repr=False)
+    notation: NotationTable = field(
+        default_factory=lambda: NotationTable(builtin_notations()), repr=False
+    )
 
     def __post_init__(self) -> None:
         self.sort_signatures = dict(self.sort_signatures)
@@ -890,6 +894,7 @@ class Engine:
             sort_arities=self.sort_arities,
             bridge=self.bridge,
             validate_rules=False,
+            notation=self.notation,
         )
 
     @contextmanager
@@ -1442,6 +1447,7 @@ def make_engine(
     validate_rules: bool = True,
     signatures: Optional[Dict[str, SortSignature]] = None,
     precedence: Optional[Dict[str, int]] = None,
+    notation: Optional[NotationTable] = None,
 ) -> Engine:
     """Construct an ``Engine``.
 
@@ -1449,7 +1455,9 @@ def make_engine(
     a theory into one engine cannot affect another built from the same
     arguments. Two deliberate exceptions are shared by reference:
     ``ground_cache`` (pass one dict to several engines to reuse normalized
-    ground terms) and ``trace`` (an output sink for rewrite steps).
+    ground terms), ``trace`` (an output sink for rewrite steps), and
+    ``notation`` (engines derived from one another read and write the same
+    notation and program variables).
     """
 
     cfg = (
@@ -1485,6 +1493,7 @@ def make_engine(
         else dict(installed_theories),
         bridge=KernelBridge() if bridge is None else bridge,
         validate_rules=validate_rules,
+        notation=NotationTable(builtin_notations()) if notation is None else notation,
     )
 
 

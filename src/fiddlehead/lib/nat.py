@@ -59,4 +59,7 @@ def nat_lib(name: str = "lib.nat", version: str = "1.0.0") -> Theory:
     for lemma_name, text, rewrite in LEMMAS:
         tb.lemma(lemma_name, parse_statement(text, signatures), rewrite=rewrite, induction_depth=2)
     tb.assoc_comm("mul")
+    tb.infix("-", "sub", 65)
+    tb.infix("<=", "leq", 50, "none", unicode="≤")
+    tb.infix("<", "lt", 50, "none")
     return tb.build()

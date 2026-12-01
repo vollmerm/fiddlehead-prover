@@ -24,7 +24,7 @@ from ..rewrite import term_vars
 from ..syntax import Const, Term, TypeConst, V, add, append, cons, fn, mul, nil, zero
 from ..theory import Theory, TheoryBuilder, parse_statement, signature_engine
 from ..lib.state import STATE, lookup
-from .imp import aminus, anum, aplus, atimes, avar, eval_a
+from .imp import aminus, anum, aplus, atimes, avar
 
 push, load = fn("push"), fn("load")
 iadd, isub, imul = Const("iadd"), Const("isub"), Const("imul")

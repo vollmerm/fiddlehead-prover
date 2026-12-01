@@ -54,6 +54,7 @@ from .proof import (
     split_combine,
     statement_theorem,
 )
+from .notation import Formatter
 from .rule_classes import RuleClass
 from .select_induction import choose_induction_var
 from .syntax import App, Fun, Term, Var, false, match, true
@@ -166,20 +167,26 @@ class ProofSession:
         if current is None:
             return "<no goals>"
 
-        lines: list[str] = [f"goal: {current.goal}"]
+        fmt = self.formatter()
+        lines: list[str] = [f"goal: {fmt.formula(current.goal)}"]
         if current.assumptions:
             lines.append("assumptions:")
             for index, (lhs, rhs) in enumerate(current.assumptions):
-                lines.append(f"  {index}. {lhs} = {rhs}")
+                lines.append(f"  {index}. {fmt.equation(lhs, rhs)}")
         else:
             lines.append("assumptions: <none>")
         if current.disequalities:
             lines.append("disequalities:")
             for index, (lhs, rhs) in enumerate(current.disequalities):
-                lines.append(f"  {index}. {lhs} != {rhs}")
+                lines.append(f"  {index}. {fmt.disequation(lhs, rhs)}")
         else:
             lines.append("disequalities: <none>")
         return "\n".join(lines)
+
+    def formatter(self, unicode: bool = False) -> Formatter:
+        """Formats terms in the engine's notation."""
+
+        return Formatter(self.engine, unicode)
 
     def format_goal(self, clause: Optional[Clause] = None) -> str:
         """Public wrapper for rendering a goal or arbitrary clause."""
@@ -712,15 +719,14 @@ class ProofSession:
         else:
             self._close_current(combine([]))
 
-    def show(self) -> str:
+    def show(self, unicode: bool = False) -> str:
         """The current goal with numbered hypotheses, and how many remain."""
 
         if not self._open:
             return "No goals left."
         header = f"Goal 1 of {len(self._open)}:"
-        return header + "\n" + "\n".join(
-            "  " + line for line in format_clause_text(self._open[0].clause).splitlines()
-        )
+        text = format_clause_text(self._open[0].clause, self.formatter(unicode))
+        return header + "\n" + "\n".join("  " + line for line in text.splitlines())
 
     @_tactic("induct")
     def induct(

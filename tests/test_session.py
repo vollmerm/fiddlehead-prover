@@ -133,7 +133,7 @@ class TestSessionPrettyPrinting:
 
         text = session.describe()
         assert "goals: 1" in text
-        assert "goal: eq(x, y)" in text
+        assert "goal: x = y" in text
         assert "assumptions:" in text
         assert "0. x = 0" in text
         assert "disequalities:" in text
@@ -369,7 +369,7 @@ class TestSessionEdgeCases:
 
         message = str(excinfo.value)
         assert "exact failed" in message
-        assert "goal: eq(x, y)" in message
+        assert "goal: x = y" in message
         assert "available IHs:" in message
 
 

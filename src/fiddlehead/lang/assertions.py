@@ -14,10 +14,11 @@ heart of the assignment rule::
     holds(subst_assn(A, x, a), s) = holds(A, put(s, x, eval_a(a, s)))
 """
 
+from ..notation import hole
 from ..rewrite import term_vars
-from ..syntax import Const, Fun, V, and_, eq, fn, false, if_, implies, not_, true
+from ..syntax import Const, V, and_, eq, fn, false, if_, implies, not_, true
 from ..theory import Theory, TheoryBuilder, parse_statement, signature_engine
-from ..lib.state import STATE, lookup
+from ..lib.state import STATE
 from .imp import aminus, anum, aplus, atimes, avar, band, beq, ble, bnot, eval_a, eval_b
 
 atrue, afalse = Const("atrue"), Const("afalse")
@@ -92,6 +93,15 @@ def assertion_theory(name: str = "lang.assn", version: str = "1.0.0") -> Theory:
         (subst_assn(aleq(a1, a2), x, e), aleq(subst_a(a1, x, e), subst_a(a2, x, e)), "subst-aleq"),
         (subst_assn(aeq(a1, a2), x, e), aeq(subst_a(a1, x, e), subst_a(a2, x, e)), "subst-aeq"),
     ], precedence=16)
+    # Notation: x <= y /\\ ~(x = 0) ==> y != 0
+    tb.notation("true", "atrue")
+    tb.notation("false", "afalse")
+    tb.prefix("~", "anot", 40, unicode="¬")
+    tb.infix("/\\", "aand", 35, unicode="∧")
+    tb.infix("==>", "aimp", 25, "right", unicode="⟹")
+    tb.infix("<=", "aleq", 50, "none", unicode="≤")
+    tb.infix("=", "aeq", 50, "none")
+    tb.notation("_ != _", anot(aeq(hole(0), hole(1))), 50, unicode="_ ≠ _")
     signatures = signature_engine(imp_theory(), tb)
     for lemma_name, text, var_name in LEMMAS:
         clause = parse_statement(text, signatures)

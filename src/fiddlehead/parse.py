@@ -1,172 +1,40 @@
-from __future__ import annotations
-
-"""A small parser for terms, equations, and clauses.
+"""Parsing terms, equations, and clauses.
 
 Syntax::
 
     clause  := [hyps "|-"] formula
     hyps    := hyp ("," hyp)*
-    hyp     := term "=" term | term "!=" term | term
-    formula := disj ["==>" formula]
-    disj    := conj ("\\/" conj)*
-    conj    := unary ("/\\" unary)*
-    unary   := "~" unary | atom
-    atom    := term ["=" term | "!=" term]
-    term    := NUMBER | IDENT ["(" term ("," term)* ")"] | "(" formula ")"
+    hyp     := expr "=" expr | expr "!=" expr | expr
+    expr    := NUMBER | IDENT ["(" expr ("," expr)* ")"] | "(" expr [":" SORT] ")"
+             | a notation
+
+Notations come from the engine's installed theories (see
+:mod:`fiddlehead.notation`). Always available: ``a = b`` (``eq``),
+``a != b``, ``~p``, ``p /\\ q``, ``p \\/ q`` and ``p ==> q`` (loosest to
+tightest: ``==>``, ``\\/``, ``/\\``, ``~``, ``=``). With ``core.nat``:
+``x + y`` and ``x * y``; with ``lang.imp``: ``x := x + 1; while ~(x = 0) do
+... end``, and so on.
 
 Identifiers with a registered signature are function symbols (constants need
 no parentheses); every other identifier is a variable. Variable sorts are
 inferred from the symbols' signatures, so ``xs`` in ``append(xs, nil)``
-becomes a ``List`` variable. A number ``n`` is ``S(...S(0))``.
+becomes a ``List`` variable; ``(x : Nat)`` states one. A number ``n`` is
+``S(...S(0))``.
 
-In a goal, ``a = b`` is ``eq(a, b)``, ``a != b`` is ``neq(a, b)``,
-``~p`` is ``not(p)``, ``/\\`` / ``\\/`` / ``==>`` are ``and``, ``or`` and
-``implies``. A hypothesis ``a = b`` is an assumption, ``a != b`` a
-disequality, and a bare Boolean term ``p`` the assumption ``p = true``.
+A hypothesis ``a = b`` is an assumption, ``a != b`` a disequality, and a
+bare Boolean term ``p`` the assumption ``p = true``.
 """
 
-import re
+from __future__ import annotations
+
 from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Tuple
 
+from .notation import ParseError as ParseError, _Elaborator, _Node, _Op, object_sort, parse_tree
 from .syntax import Fun, Term, TypeConst, TypeVar, V, Var, apply_subst
 from .validation import EngineLike, _apply_type_subst, _infer_type_inner
 
 if TYPE_CHECKING:
     from .proof import Clause
-
-_TOKEN = re.compile(
-    r"\s*(?:(?P<op>\|-|==>|!=|/\\|\\/|[=(),~])|(?P<num>\d+)|(?P<id>[A-Za-z_][A-Za-z0-9_.']*))"
-)
-
-
-class ParseError(ValueError):
-    """The text could not be parsed (or typed)."""
-
-
-def _tokenize(text: str) -> List[str]:
-    tokens: List[str] = []
-    pos = 0
-    text = text.rstrip()
-    while pos < len(text):
-        match = _TOKEN.match(text, pos)
-        if match is None or match.end() == pos:
-            raise ParseError(f"Unexpected character {text[pos:].strip()[:1]!r} at {pos}: {text}")
-        tokens.append(match.group("op") or match.group("num") or match.group("id"))
-        pos = match.end()
-    return tokens
-
-
-class _Parser:
-    def __init__(self, text: str, engine: EngineLike) -> None:
-        self.text = text
-        self.tokens = _tokenize(text)
-        self.pos = 0
-        self.engine = engine
-
-    # -- token helpers --------------------------------------------------------
-
-    def peek(self) -> Optional[str]:
-        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
-
-    def take(self, expected: Optional[str] = None) -> str:
-        token = self.peek()
-        if token is None:
-            raise ParseError(f"Unexpected end of input: {self.text}")
-        if expected is not None and token != expected:
-            raise ParseError(f"Expected {expected!r} but found {token!r}: {self.text}")
-        self.pos += 1
-        return token
-
-    def done(self) -> None:
-        if self.peek() is not None:
-            raise ParseError(f"Unexpected {self.peek()!r}: {self.text}")
-
-    # -- grammar --------------------------------------------------------------
-
-    def formula(self) -> Term:
-        left = self.disj()
-        if self.peek() == "==>":
-            self.take()
-            return Fun("implies", (left, self.formula()))
-        return left
-
-    def disj(self) -> Term:
-        out = self.conj()
-        while self.peek() == "\\/":
-            self.take()
-            out = Fun("or", (out, self.conj()))
-        return out
-
-    def conj(self) -> Term:
-        out = self.unary()
-        while self.peek() == "/\\":
-            self.take()
-            out = Fun("and", (out, self.unary()))
-        return out
-
-    def unary(self) -> Term:
-        if self.peek() == "~":
-            self.take()
-            return Fun("not", (self.unary(),))
-        return self.atom()
-
-    def atom(self) -> Term:
-        left = self.term()
-        if self.peek() == "=":
-            self.take()
-            return Fun("eq", (left, self.term()))
-        if self.peek() == "!=":
-            self.take()
-            return Fun("neq", (left, self.term()))
-        return left
-
-    def term(self) -> Term:
-        token = self.take()
-        if token == "(":
-            inner = self.formula()
-            self.take(")")
-            return inner
-        if token.isdigit():
-            out: Term = Fun("0", ())
-            for _ in range(int(token)):
-                out = Fun("S", (out,))
-            return out
-        if not (token[0].isalpha() or token[0] == "_"):
-            raise ParseError(f"Unexpected {token!r}: {self.text}")
-        signature = self.engine.sort_signatures.get(token)
-        args: List[Term] = []
-        if self.peek() == "(":
-            self.take()
-            if self.peek() != ")":
-                args.append(self.formula())
-                while self.peek() == ",":
-                    self.take()
-                    args.append(self.formula())
-            self.take(")")
-            if signature is None:
-                raise ParseError(
-                    f"Unknown function symbol {token!r}; register its signature first."
-                )
-        if signature is None:
-            return Var(token)
-        if len(args) != len(signature.arg_sorts):
-            raise ParseError(
-                f"{token} takes {len(signature.arg_sorts)} argument(s), got {len(args)}."
-            )
-        return Fun(token, tuple(args))
-
-    def hyp(self) -> Tuple[str, Term, Term]:
-        left = self.term()
-        if self.peek() == "=":
-            self.take()
-            return ("eq", left, self.term())
-        if self.peek() == "!=":
-            self.take()
-            return ("neq", left, self.term())
-        return ("eq", left, Fun("true", ()))
-
-    def has_turnstile(self) -> bool:
-        return "|-" in self.tokens
 
 
 def _sorted_vars(
@@ -199,16 +67,43 @@ def _sorted_vars(
     return out
 
 
-def parse_term(
-    text: str, engine: EngineLike, vars: Mapping[str, Var] | None = None
-) -> Term:
-    """Parse a term or formula (``a = b`` becomes ``eq(a, b)``)."""
+def _finish(
+    terms: List[Term], engine: EngineLike, vars: Mapping[str, Var] | None, elaborator: _Elaborator
+) -> Dict[Var, Term]:
+    fixed = dict(vars or {})
+    for name, sort in elaborator.ascribed.items():
+        known = fixed.get(name)
+        if known is not None and known.sort not in (None, sort):
+            raise ParseError(f"{name} is given two sorts: {known.sort} and {sort}")
+        fixed.setdefault(name, V(name, sort))
+    return _sorted_vars(terms, engine, fixed)
 
-    parser = _Parser(text, engine)
-    term = parser.formula()
+
+def parse_term(
+    text: str,
+    engine: EngineLike,
+    vars: Mapping[str, Var] | None = None,
+    sort: Optional[str] = None,
+) -> Term:
+    """Parse a term or formula. ``sort`` is the sort expected (it decides
+    between notations with the same written form, e.g. ``sort="Assn"``)."""
+
+    parser, table = parse_tree(text, engine)
+    tree = parser.expr()
     parser.done()
-    mapping = _sorted_vars([term], engine, vars or {})
+    elaborator = _Elaborator(engine, table)
+    elaborator.declare(tree)
+    term = elaborator.term(tree, sort, object_sort(table, sort))
+    mapping = _finish([term], engine, vars, elaborator)
     return apply_subst(term, mapping)
+
+
+def _hypothesis(node: _Node, elaborator: _Elaborator) -> Tuple[str, Term, Term]:
+    if isinstance(node, _Op) and node.parts in (("_", "=", "_"), ("_", "!=", "_")):
+        left = elaborator.term(node.args[0])
+        right = elaborator.term(node.args[1], elaborator.sorts.of(left))
+        return ("eq" if node.parts[1] == "=" else "neq", left, right)
+    return ("eq", elaborator.term(node, "Bool"), Fun("true", ()))
 
 
 def parse_clause(
@@ -218,19 +113,29 @@ def parse_clause(
 
     from .proof import Clause
 
-    parser = _Parser(text, engine)
-    hyps: List[Tuple[str, Term, Term]] = []
-    if parser.has_turnstile():
+    parser, table = parse_tree(text, engine)
+    hyp_nodes: List[_Node] = []
+    if "|-" in parser.tokens:
         if parser.peek() != "|-":
-            hyps.append(parser.hyp())
+            hyp_nodes.append(parser.expr())
             while parser.peek() == ",":
                 parser.take()
-                hyps.append(parser.hyp())
+                hyp_nodes.append(parser.expr())
         parser.take("|-")
-    goal = parser.formula()
+    goal_node = parser.expr()
     parser.done()
+    elaborator = _Elaborator(engine, table)
+    for node in (*hyp_nodes, goal_node):
+        elaborator.declare(node)
+    hyps = [_hypothesis(node, elaborator) for node in hyp_nodes]
+    goal = elaborator.term(goal_node, "Bool")
+    goal_sort = elaborator.sorts.of(goal)
+    if goal_sort not in (None, "Bool"):
+        raise ParseError(
+            f"{text!r} is a {goal_sort}, not a formula; use parse_term to read a term."
+        )
     all_terms: List[Term] = [goal] + [Fun("eq", (l, r)) for _, l, r in hyps]
-    mapping = _sorted_vars(all_terms, engine, vars or {})
+    mapping = _finish(all_terms, engine, vars, elaborator)
     goal = apply_subst(goal, mapping)
     assumptions = tuple(
         (apply_subst(l, mapping), apply_subst(r, mapping)) for kind, l, r in hyps if kind == "eq"

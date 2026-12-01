@@ -32,7 +32,15 @@ BExp ::= btrue | bfalse | bnot(b) | band(b, b) | ble(a, a) | beq(a, a)
 Com  ::= skip | assign(x, a) | seq(c, c) | cif(b, c, c) | cwhile(b, c)
 ```
 
-Variables are numbered (`avar(0)`, `avar(S(0))`, ...). The semantics is
+With `lang.imp` installed, programs can be written in the usual syntax
+(see [notation.md](notation.md)):
+
+```text
+x := x + 1;  if x <= y then t := y else t := x end;  while i != b do i := i + 1 end
+```
+
+Program variables are numbered in the kernel (`avar(0)`, `avar(S(0))`,
+...); the engine remembers their names. The semantics is
 *fuel-indexed*: `exec_s(n, c, s)` is the final state and `halts(n, c, s)`
 says whether `n` steps of fuel were enough. Both are structurally recursive
 on `n`, so the kernel accepts them as definitions. Nothing about how programs
@@ -40,8 +48,8 @@ run is assumed, in contrast to asserting a non-terminating `while`
 unfolding. `exec(n, c, s)` returns `some(state)` or `none`.
 
 ```python
-program = seq(assign(x, anum(3)), assign(y, aplus(avar(x), avar(x))))
-normalize(exec_(fuel, program, Const("empty")), engine)   # some(put(put(empty, ...)))
+run = parse_term("exec(5, x := 3; y := x + x, empty)", engine)
+pretty(normalize(run, engine), engine)        # some(put(put(empty, 0, 3), 1, 6))
 ```
 
 Proved meta-theorems:
@@ -55,7 +63,9 @@ Proved meta-theorems:
 ## Assertions
 
 `Assn ::= atrue | afalse | aand | anot | aimp | abool(b) | aleq(a, a) | aeq(a, a)`,
-with `holds(A, s)`. `subst_assn(A, x, a)` substitutes an expression for a
+with `holds(A, s)`. In notation: `true`, `false`, `/\`, `~`, `==>`,
+`a <= b`, `a = b` and `a != b`, e.g. `x <= y /\ ~(x = 0)`; `abool(b)` lifts an
+IMP condition. Names that are not program variables are logical variables. `subst_assn(A, x, a)` substitutes an expression for a
 program variable, and the substitution lemma
 `holds(subst_assn(A, x, a), s) = holds(A, put(s, x, eval_a(a, s)))` is proved
 by induction.
@@ -112,19 +122,29 @@ hl.consequence(t, pre=P2, post=Q2)   # proves P2 ==> P and Q ==> Q2
 
 `verify(engine, pre, cmd, post, invariants)` computes weakest preconditions,
 proves the verification conditions with the prover, and assembles the
-triple. Loops need an invariant: `invariants` maps each `cwhile(b, c)` term
-to one. If a condition cannot be proved, `HoareError` carries the failure
-report (counterexample, stuck goals, lemma suggestions).
+triple. The parts can be terms or text, or the whole triple can be one
+string. Loops need an invariant: `invariants` lists them in the order the
+loops appear (or maps each `cwhile(b, c)` term to one).
 
 ```python
-loop = cwhile(bnot(beq(avar(x), anum(a))), assign(x, aplus(avar(x), anum(1))))
-triple = verify(engine, atrue, seq(assign(x, anum(0)), loop), aeq(avar(x), anum(a)),
-                {loop: atrue})
+triple = verify(engine, "{true} x := 0; while x != a do x := x + 1 end {x = a}",
+                invariants=["true"])
 assert triple.theorem.axioms == frozenset()
+hoare_logic(engine).show(triple)   # {true} x := 0; while x != a do ... end {x = a}
+```
+
+If a condition cannot be proved, `HoareError` shows it with its
+substitutions carried out, and a state that falsifies it when the prover
+finds one, followed by the prover's report:
+
+```text
+Could not prove the verification condition
+  true  ==>  (abool(x <= y) ==> y <= x) /\ (~abool(x <= y) ==> x <= x)
+It is false when x = 0, y = 1.
 ```
 
 `examples/verify_imp_programs.py` also verifies multiplication by repeated
-addition (`r = a * b`), the sum of `1..b` (`2r = b(b + 1)`), and division by
-repeated subtraction (`a = q * b + r /\ r < b`). The
+addition (`r = a * b`), the sum of `1..b` (`r + r = b * (b + 1)`), and
+division by repeated subtraction (`a = q * b + r /\ ~(b <= r)`). The
 [Hoare logic tutorial](hoare-logic-tutorial.md) walks through the rules step
 by step.

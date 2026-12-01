@@ -24,8 +24,9 @@ Meta-theorems proved here:
 from typing import Dict
 
 from ..logic import kernel as K
+from ..notation import hole
 from ..rewrite import Engine
-from ..syntax import Const, Fun, Term, TypeConst, V, Var, add, and_, eq, false, fn, if_, mul, true
+from ..syntax import Const, Fun, TypeConst, V, Var, add, and_, eq, false, fn, if_, mul, true
 from ..theory import Theory, TheoryBuilder, get_theorem_environment, parse_statement, signature_engine
 from ..lib.state import STATE, lookup, put
 
@@ -58,7 +59,6 @@ def imp_theory(name: str = "lang.imp", version: str = "1.0.0") -> Theory:
     b1, b2 = V("imp_b1", "BExp"), V("imp_b2", "BExp")
     c1, c2 = V("imp_c1", "Com"), V("imp_c2", "Com")
     s = V("imp_s", "Map")
-    nat = TypeConst("Nat")
 
     tb = TheoryBuilder(name, version, depends_on=("lib.state", "lib.nat"))
     tb.datatype("AExp", [
@@ -149,6 +149,23 @@ def imp_theory(name: str = "lang.imp", version: str = "1.0.0") -> Theory:
             "exec-def",
         ),
     ], precedence=12)
+    # Notation: x := x + 1; if x <= y then skip else y := x end; while ...
+    tb.coercion("anum", "Nat", "AExp")
+    tb.program_variables("avar", "AExp")
+    tb.infix("+", "aplus", 65)
+    tb.infix("-", "aminus", 65)
+    tb.infix("*", "atimes", 70)
+    tb.notation("true", "btrue")
+    tb.notation("false", "bfalse")
+    tb.prefix("~", "bnot", 40, unicode="¬")
+    tb.infix("/\\", "band", 35, unicode="∧")
+    tb.infix("<=", "ble", 50, "none", unicode="≤")
+    tb.infix("=", "beq", 50, "none")
+    tb.notation("_ != _", Fun("bnot", (Fun("beq", (hole(0), hole(1))),)), 50, unicode="_ ≠ _")
+    tb.notation("_ := _", "assign", 20, program_variables=[0])
+    tb.infix(";", "seq", 10, "right")
+    tb.notation("if _ then _ else _ end", "cif")
+    tb.notation("while _ do _ end", "cwhile")
     signatures = signature_engine(tb)
     fuel = V("n", "Nat")
     for lemma_name, text in LEMMAS:

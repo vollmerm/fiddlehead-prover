@@ -60,18 +60,21 @@ BExp ::= btrue | bfalse | bnot(b) | band(b, b) | ble(a, a) | beq(a, a)
 Com  ::= skip | assign(x, a) | seq(c, c) | cif(b, c, c) | cwhile(b, c)
 ```
 
-Program variables are numbers: `avar(0)` is the first variable, `avar(S(0))`
-the second, and so on. A state is a map from variable numbers to values,
-built from `empty` and `put(s, x, v)`. `lookup(s, x)` reads a variable and
-defaults to `0`.
-
-The example names its variable and constants:
+They have the usual notation (see [notation.md](notation.md)), so programs
+are written as text:
 
 ```python
-x = num(0)
-one, two, three = anum(num(1)), anum(num(2)), anum(num(3))
-program = seq(assign(x, one), cif(ble(avar(x), one), assign(x, two), assign(x, three)))
+(x,) = declare_program_variables(engine, "x")
+program = parse_term("x := 1; if x <= 1 then x := 2 else x := 3 end", engine)
+pretty(program, engine)    # prints it back the same way
 ```
+
+In the kernel, program variables are numbers: `avar(0)` is the first
+variable, `avar(S(0))` the second, and so on. The engine remembers their
+names: `declare_program_variables` numbers them in order, and a name a
+program assigns to is declared automatically. A state is a map from
+variable numbers to values, built from `empty` and `put(s, x, v)`.
+`lookup(s, x)` reads a variable and defaults to `0`.
 
 ---
 
@@ -96,8 +99,9 @@ halts(S(n), cwhile(b, c), s)  = if(eval_b(b, s), and(halts(n, c, s), halts(n, cw
 `exec(n, c, s)` packages the two as an option:
 
 ```python
-normalize(exec_(num(5), program, start), engine)   # some(put(put(put(empty, 0, 0), 0, S(0)), 0, S(S(0))))
-normalize(exec_(num(1), program, start), engine)   # none: one step of fuel is not enough
+run = parse_term("exec(5, x := 1; if x <= 1 then x := 2 else x := 3 end, put(empty, 0, 0))", engine)
+pretty(normalize(run, engine), engine)   # some(put(put(put(empty, 0, 0), 0, 1), 0, 2))
+# With fuel 1 instead of 5 the result is none: one step is not enough.
 ```
 
 Two facts make fuel harmless. They are proved in `lang.imp`:
@@ -118,9 +122,11 @@ Assn ::= atrue | afalse | aand(A, A) | anot(A) | aimp(A, A)
        | abool(b) | aleq(a, a) | aeq(a, a)
 ```
 
-`holds(A, s)` evaluates an assertion in a state. Assertions can mention
-*logical* variables such as `anum(a)` for a Nat variable `a`, which stand for
-arbitrary values.
+In notation they are written `x = 0`, `x <= y /\ ~(y = 0)`, `P ==> Q`, and
+so on; parse one with `parse_term(text, engine, sort="Assn")`. `holds(A, s)`
+evaluates an assertion in a state. Names that are not program variables are
+*logical* variables, which stand for arbitrary values: in `x = a`, `x` is
+the program variable and `a` any number.
 
 A triple `{P} c {Q}` is the kernel theorem
 
@@ -170,9 +176,15 @@ Work backwards from the postcondition `x = 2`. Between the two commands,
 `x = 1` holds:
 
 ```python
-pre, post = aeq(avar(x), anum(zero)), aeq(avar(x), two)
-middle = aeq(avar(x), one)
-cond = ble(avar(x), one)
+def assn(text):
+    return parse_term(text, engine, sort="Assn")
+
+def aexp(text):
+    return parse_term(text, engine, sort="AExp")
+
+pre, post = assn("x = 0"), assn("x = 2")
+middle = assn("x = 1")
+cond = parse_term("x <= 1", engine, sort="BExp")
 ```
 
 Each branch of the `if` is an assignment. The assignment rule gives a
@@ -180,10 +192,12 @@ precondition of its own, which `consequence` strengthens to what `if_`
 expects:
 
 ```python
-then = hl.consequence(hl.assign(post, x, two), pre=aand(middle, abool(cond)))
-orelse = hl.consequence(hl.assign(post, x, three), pre=aand(middle, anot(abool(cond))))
+then = hl.consequence(hl.assign(post, x, aexp("2")), pre=assn("x = 1 /\\ abool(x <= 1)"))
+orelse = hl.consequence(hl.assign(post, x, aexp("3")), pre=assn("x = 1 /\\ ~abool(x <= 1)"))
 branch = hl.if_(cond, middle, then, orelse)
 ```
+
+(`abool(b)` turns the IMP condition `b` into an assertion.)
 
 The `else` branch needs `x = 1 /\ ~(x <= 1) ==> 3 = 2`. Its premise is
 contradictory, and the prover finds that.
@@ -191,9 +205,10 @@ contradictory, and the prover finds that.
 Finally the first assignment, sequencing, and the precondition:
 
 ```python
-first = hl.assign(middle, x, one)
+first = hl.assign(middle, x, aexp("1"))
 triple = hl.consequence(hl.seq(first, branch), pre=pre)
 assert triple.theorem.axioms == frozenset()
+hl.show(triple)   # {x = 0} x := 1; if x <= 1 then x := 2 else x := 3 end {x = 2}
 ```
 
 ---
@@ -205,16 +220,18 @@ itself. It computes weakest preconditions, proves the verification
 conditions, and assembles the triple:
 
 ```python
-triple = verify(engine, pre, program, post)
+triple = verify(engine, "{x = 0} x := 1; if x <= 1 then x := 2 else x := 3 end {x = 2}")
 ```
 
+Each part can also be given separately, as text or as a term:
+`verify(engine, "x = 0", program, "x = 2")`.
+
 Loops need an **invariant**: an assertion that holds before the loop and is
-preserved by the body. `invariants` maps each `cwhile` term to its
-invariant:
+preserved by the body. `invariants` lists one per loop, in the order the
+loops appear in the program:
 
 ```python
-loop = cwhile(ble(avar(x), anum(zero)), assign(x, aplus(avar(x), one)))
-verify(engine, pre, loop, aeq(avar(x), one), {loop: aleq(avar(x), one)})
+verify(engine, "{x = 0} while x <= 0 do x := x + 1 end {x = 1}", invariants=["x <= 1"])
 ```
 
 For this loop `verify` proves three conditions:
@@ -228,23 +245,31 @@ its own.
 
 Larger programs work the same way. `examples/verify_imp_programs.py`
 verifies multiplication by repeated addition, the sum `1 + ... + b`, and
-division by repeated subtraction (`a = q * b + r` with `r < b`).
+division by repeated subtraction (`a = q * b + r` with `r < b`), e.g.
+
+```python
+verify(engine, "{true} r := 0; i := 0; while i != b do r := r + a; i := i + 1 end {r = a * b}",
+       invariants=["r = i * a"])
+```
 
 ---
 
 ## 8. When verification fails
 
-If a condition cannot be proved, `verify` raises `HoareError` with the
-prover's failure report. With the postcondition `x = 3`:
+If a condition cannot be proved, `verify` raises `HoareError`. With the
+postcondition `x = 3`:
 
 ```text
-Could not prove the verification condition aeq(avar(0), anum(0)) ==> ...
-Proof failed: the goal is false: hl_s = empty
-Counterexample: hl_s = empty
+Could not prove the verification condition
+  x = 0  ==>  (abool(1 <= 1) ==> 2 = 3) /\ (~abool(1 <= 1) ==> 3 = 3)
+It is false when x = 0.
 ```
 
-The counterexample is a starting state from which the program ends in a
-state that violates the postcondition.
+The condition is shown with the assignments' substitutions carried out:
+after `x := 1`, the `if` takes its first branch (`1 <= 1`), and then
+`x := 2` would need `2 = 3`. The counterexample is a starting state from
+which the program ends in a state that violates the postcondition. The
+prover's full report (stuck goals, suggested lemmas) follows.
 
 ---
 

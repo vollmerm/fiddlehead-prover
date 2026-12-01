@@ -46,6 +46,7 @@ from .select_induction import _vars_in_clause, choose_induction_var
 from .testing import Counterexample, find_counterexample
 
 if TYPE_CHECKING:
+    from .notation import Formatter
     from .rewrite import EngineConfig
 
 Back = Callable[[K.Theorem], K.Theorem]
@@ -1750,6 +1751,7 @@ class ProofResult:
     suggestions: Tuple[Clause, ...] = ()
     lemmas: Tuple[K.Theorem, ...] = ()
     clause_theorem: Optional[K.Theorem] = None
+    engine: Optional[Engine] = field(default=None, repr=False, compare=False)
 
     def __bool__(self) -> bool:
         return self.ok
@@ -2161,11 +2163,17 @@ def prove(
         )
     if thm is not None:
         return ProofResult(
-            ok=True, trace=trace, theorem=statement_theorem(thm), clause_theorem=thm
+            ok=True,
+            trace=trace,
+            theorem=statement_theorem(thm),
+            clause_theorem=thm,
+            engine=engine,
         )
     reason = _failure_reason(stats, depth)
     if not diagnose:
-        return ProofResult(ok=False, trace=trace, reason=reason, stuck=tuple(stats.stuck))
+        return ProofResult(
+            ok=False, trace=trace, reason=reason, stuck=tuple(stats.stuck), engine=engine
+        )
     counterexample = _safe_counterexample(clause, engine)
     if counterexample is not None:
         reason = f"the goal is false: {counterexample}"
@@ -2179,6 +2187,7 @@ def prove(
         stuck=_dedupe_stuck(stats.stuck),
         counterexample=counterexample,
         suggestions=suggestions,
+        engine=engine,
     )
     if speculate > 0 and suggestions:
         retried = _speculate(
@@ -2593,29 +2602,34 @@ def lemma_rules(result: ProofResult) -> Tuple[Rule, ...]:
     return tuple(out)
 
 
-def render_failure(result: ProofResult, max_goals: int = 3) -> str:
+def render_failure(result: ProofResult, max_goals: int = 3, unicode: bool = False) -> str:
     """Explain a failed proof: reason, counterexample, stuck goals, and
-    lemma suggestions."""
+    lemma suggestions (in the notation of the engine that ran it)."""
 
+    from .notation import Formatter
+
+    fmt = Formatter(result.engine, unicode)
     if result.ok:
         return f"Proved: {result.theorem}"
     lines = [f"Proof failed: {result.reason}"]
     if result.counterexample is not None:
-        lines.append(f"Counterexample: {result.counterexample}")
-        lines.append(f"  (the goal evaluates to {result.counterexample.goal_value})")
+        example = result.counterexample
+        values = ", ".join(f"{var.name} = {fmt.term(value)}" for var, value in example.assignment)
+        lines.append(f"Counterexample: {values or example}")
+        lines.append(f"  (the goal evaluates to {fmt.term(example.goal_value)})")
     for index, goal in enumerate(result.stuck[:max_goals]):
         lines.append(f"Stuck goal {index + 1}: {goal.reason}")
-        lines.append(_indent(_format_clause(goal.clause), "  "))
+        lines.append(_indent(_format_clause(goal.clause, fmt), "  "))
         for note in goal.notes:
             lines.append(f"  - {note}")
         if goal.blocking is not None:
-            lines.append(f"  - stuck at: {goal.blocking}")
+            lines.append(f"  - stuck at: {fmt.term(goal.blocking)}")
     if len(result.stuck) > max_goals:
         lines.append(f"(and {len(result.stuck) - max_goals} more stuck goals)")
     if result.suggestions:
         lines.append("Lemmas that might help (not refuted by testing):")
         for clause in result.suggestions:
-            lines.append(f"  {_format_goal(clause.goal)}")
+            lines.append(f"  {fmt.formula(clause.goal)}")
         lines.append("Prove one and register it as a rewrite rule, or pass speculate=1.")
     return "\n".join(lines)
 
@@ -2624,23 +2638,27 @@ def _indent(text: str, prefix: str) -> str:
     return "\n".join(prefix + line for line in text.splitlines())
 
 
-def _format_goal(goal: Term) -> str:
-    eq_goal = goal_equality(goal)
-    if eq_goal is not None:
-        return f"{eq_goal[0]} = {eq_goal[1]}"
-    return str(goal)
+def _format_goal(goal: Term, fmt: "Optional[Formatter]" = None) -> str:
+    from .notation import Formatter
+
+    return (fmt or Formatter()).formula(goal)
 
 
-def _format_clause(clause: Clause) -> str:
+def _format_clause(clause: Clause, fmt: "Optional[Formatter]" = None) -> str:
+    """Numbered hypotheses and the goal, one per line."""
+
+    from .notation import Formatter
+
+    fmt = fmt or Formatter()
     lines = []
     for index, (left, right) in enumerate(clause.assumptions):
-        lines.append(f"H{index}: {left} = {right}")
+        lines.append(f"H{index}: {fmt.equation(left, right)}")
     for index, (left, right) in enumerate(clause.disequalities):
-        lines.append(f"D{index}: {left} != {right}")
+        lines.append(f"D{index}: {fmt.disequation(left, right)}")
     for index, ih in enumerate(clause.ihs):
         cond = ""
         if ih.conditions:
-            cond = " if " + ", ".join(f"{l} = {r}" for l, r in ih.conditions)
-        lines.append(f"{ih.name or f'IH.{index}'}: {ih.lhs} = {ih.rhs}{cond}")
-    lines.append(f"|- {_format_goal(clause.goal)}")
+            cond = " if " + ", ".join(fmt.equation(l, r) for l, r in ih.conditions)
+        lines.append(f"{ih.name or f'IH.{index}'}: {fmt.equation(ih.lhs, ih.rhs)}{cond}")
+    lines.append(f"|- {fmt.formula(clause.goal)}")
     return "\n".join(lines)

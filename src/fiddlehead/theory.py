@@ -19,6 +19,14 @@ from .syntax import TypeTerm
 from .certify import TheoremProof
 from .logic import kernel as K
 from .logic.formula import Eqn, Sequent
+from .notation import (
+    Coercion,
+    NotationDecl,
+    ProgramVariables,
+    infix as notation_infix,
+    mixfix,
+    prefix as notation_prefix,
+)
 from .rewrite import (
     Engine,
     EngineConfig,
@@ -160,6 +168,8 @@ class Theory:
       lemma of the right shape if there is one, otherwise by an axiom.
     * ``induction_axioms`` assert induction principles for abstract sorts:
       ``(axiom-name, sort, ((symbol, recursive_positions), ...))``.
+    * ``notations`` are written forms for terms (see
+      :mod:`fiddlehead.notation`); they affect only parsing and printing.
     """
 
     name: str
@@ -177,6 +187,7 @@ class Theory:
     assoc: Tuple[str, ...] = ()
     comm: Tuple[str, ...] = ()
     default_scopes: Tuple[str, ...] = ()
+    notations: Tuple[NotationDecl, ...] = ()
 
     def __post_init__(self) -> None:
         for attr in (
@@ -190,6 +201,7 @@ class Theory:
             "assoc",
             "comm",
             "default_scopes",
+            "notations",
         ):
             object.__setattr__(self, attr, tuple(getattr(self, attr)))
         for attr in ("sort_arities", "sort_signatures", "precedence"):
@@ -269,6 +281,7 @@ def nat_theory(name: str = "core.nat", version: str = "1.0.0") -> Theory:
         precedence={"mul": 4, "add": 3},
         assoc=("add",),
         comm=("add",),
+        notations=(notation_infix("+", "add", 65), notation_infix("*", "mul", 70)),
     )
 
 
@@ -565,6 +578,10 @@ def list_theory(name: str = "core.list", version: str = "1.0.0") -> Theory:
         ),
         schemes=(list_induction_scheme(),),
         precedence={"append": 3, "length": 4, "cons": 2},
+        notations=(
+            notation_infix("++", "append", 60, "right"),
+            notation_infix("::", "cons", 62, "right"),
+        ),
     )
 
 
@@ -718,6 +735,7 @@ class TheoryBuilder:
         self._precedence: Dict[str, int] = {}
         self._assoc: list[str] = []
         self._comm: list[str] = []
+        self._notations: list[NotationDecl] = []
 
     def datatype(
         self,
@@ -778,6 +796,53 @@ class TheoryBuilder:
         self._schemes.append(scheme)
         return self
 
+    def infix(
+        self, op: str, symbol: str, prec: int, assoc: str = "left", unicode: Optional[str] = None
+    ) -> "TheoryBuilder":
+        """Write ``symbol(a, b)`` as ``a op b`` (higher ``prec`` binds
+        tighter; ``assoc`` is ``left``, ``right`` or ``none``)."""
+
+        self._notations.append(notation_infix(op, symbol, prec, assoc, unicode))
+        return self
+
+    def prefix(self, op: str, symbol: str, prec: int, unicode: Optional[str] = None) -> "TheoryBuilder":
+        """Write ``symbol(a)`` as ``op a``."""
+
+        self._notations.append(notation_prefix(op, symbol, prec, unicode))
+        return self
+
+    def notation(
+        self,
+        form: str,
+        template: "Term | str",
+        prec: int = 100,
+        assoc: str = "none",
+        unicode: Optional[str] = None,
+        program_variables: Sequence[int] = (),
+    ) -> "TheoryBuilder":
+        """A written form with keywords and ``_`` holes, e.g.
+        ``notation("while _ do _ end", "cwhile")``; see
+        :func:`fiddlehead.notation.mixfix`."""
+
+        self._notations.append(
+            mixfix(form, template, prec, assoc, unicode, program_variables)
+        )
+        return self
+
+    def coercion(self, symbol: str, source: str, target: str) -> "TheoryBuilder":
+        """Inside notations, wrap a number or name in ``symbol`` where
+        ``target`` is expected (``coercion("anum", "Nat", "AExp")``)."""
+
+        self._notations.append(Coercion(symbol, source, target))
+        return self
+
+    def program_variables(self, symbol: str, sort: str) -> "TheoryBuilder":
+        """Inside notations, a program variable's name where ``sort`` is
+        expected means ``symbol(its number)``."""
+
+        self._notations.append(ProgramVariables(symbol, sort))
+        return self
+
     def assoc_comm(self, op: str) -> "TheoryBuilder":
         """Normalize ``op`` modulo associativity and commutativity (justified
         by this theory's lemmas of that shape, if any, otherwise axioms)."""
@@ -800,6 +865,7 @@ class TheoryBuilder:
             precedence=dict(self._precedence),
             assoc=tuple(self._assoc),
             comm=tuple(self._comm),
+            notations=tuple(self._notations),
         )
 
 
@@ -1131,6 +1197,8 @@ def _install_theory_impl(
     engine.config.assoc.update(theory.assoc)
     engine.config.comm.update(theory.comm)
     engine.ground_cache.clear()
+    for decl in theory.notations:
+        engine.notation.add(decl)
 
     if activate_scopes:
         for scope in activated:

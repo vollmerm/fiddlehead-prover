@@ -165,8 +165,17 @@ inferred:
 goal = parse("append(append(xs, ys), zs) = append(xs, append(ys, zs))", engine)
 goal = parse("x = 0, y != 2 |- add(x, y) = y", engine)   # assumptions |- goal
 goal = parse("length(xs) = 0 ==> xs = nil", engine)       # ==>, /\, \/, ~
+goal = parse("(xs ++ ys) ++ zs = xs ++ (ys ++ zs)", engine)   # theory notation
 term = parse_term("add(x, 3)", engine)                    # 3 is S(S(S(0)))
+term = parse_term("x := x + 1", engine)                   # an IMP command
 ```
+
+Installed theories add notation (`x + y`, `xs ++ ys`, IMP programs and
+assertions); `pretty(term, engine)`, `pretty_clause(clause, engine)` and
+`pretty_theorem(thm, engine)` print in it, and printed text parses back to
+the same term. `parse_term(text, engine, sort="Assn")` says which sort is
+expected, which decides between forms like `=` that mean different things
+for different sorts. See [notation.md](notation.md).
 
 ## Declaring functions and lemmas
 

@@ -665,3 +665,57 @@ def derive_equation(
         return None
 
     return attempt(list(facts), split_depth)
+
+
+# ---------------------------------------------------------------------------
+# Propositional lemmas
+# ---------------------------------------------------------------------------
+
+_PROP_CACHE: "Dict[int, Dict[Tuple[Tuple[Eqn, ...], Eqn], K.Theorem]]" = {}
+
+
+def prop_lemma(logic: K.LogicEnv, premises: Sequence[Eqn], concl: Eqn) -> K.Theorem:
+    """``premises |- concl`` for equations over Boolean variables and the
+    builtin connectives, by case analysis on every variable (all variables
+    must be Bool-typed). Cached per logic. Raises ``ValueError`` if it does
+    not hold."""
+
+    key = (tuple(premises), concl)
+    cache = _PROP_CACHE.setdefault(id(logic), {})
+    found = cache.get(key)
+    if found is not None and found.env is logic:
+        return found
+    variables = sorted(
+        {v for e in (*premises, concl) for v in e.vars()}, key=lambda v: v.name
+    )
+    lemmas = [
+        thm for symbol in logic.definitions for thm in logic.definition_theorems(symbol)
+    ]
+
+    def leaf(facts: Sequence[Eqn]) -> K.Theorem:
+        rewriter = Rewriter(logic, lemmas=lemmas, fuel=2000)
+        for fact in facts:
+            rewriter.add_fact(K.assume(logic, fact))
+        for premise in premises:
+            left = rewriter.normalize(premise.lhs)
+            right = rewriter.normalize(premise.rhs)
+            if left.rhs != right.rhs:
+                # This case contradicts a premise: anything follows.
+                absurd = K.trans(K.sym(left), K.trans(K.assume(logic, premise), right))
+                return K.explode(absurd, concl)
+        proof = rewriter.prove_eqn(concl)
+        if proof is None:
+            raise ValueError(f"prop_lemma: {concl} does not follow from {list(premises)}")
+        return proof
+
+    def split(index: int, facts: list[Eqn]) -> K.Theorem:
+        if index == len(variables):
+            return leaf(facts)
+        var = variables[index]
+        on_true = split(index + 1, facts + [Eqn(var, TRUE)])
+        on_false = split(index + 1, facts + [Eqn(var, FALSE)])
+        return K.bool_cases(var, on_true, on_false)
+
+    thm = split(0, [])
+    cache[key] = thm
+    return thm

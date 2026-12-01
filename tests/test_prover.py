@@ -1012,7 +1012,7 @@ def test_typing_theories_and_installation(env) -> None:  # type: ignore
     assert [(dt.name, len(dt.params)) for dt in list_core.datatypes] == [("List", 1)]
     assert list_core.precedence["cons"] == 2
     assert list_core.precedence["append"] == 3
-    assert list_core.precedence["length"] == 3
+    assert list_core.precedence["length"] == 4
     assert one == Const("1")
 
 

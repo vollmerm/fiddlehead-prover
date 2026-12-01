@@ -618,7 +618,8 @@ class ProofSession:
         """Apply induction to the current goal for a chosen variable/scheme.
 
         ``arbitrary`` lists variables to generalize in the induction
-        hypothesis (variables occurring only in the goal always are).
+        hypothesis (all variables of the goal and its assumptions already
+        are, except those of other induction hypotheses).
         """
 
         if not self._open:

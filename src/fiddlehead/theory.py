@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from fnmatch import fnmatch
 from types import ModuleType
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from .syntax import TypeTerm
 
@@ -142,6 +142,7 @@ class LemmaDecl:
     var: Optional[Var] = None
     rewrite: bool = True
     depth: int = 12
+    induction_depth: int = 1
 
 
 @dataclass(frozen=True)
@@ -563,7 +564,7 @@ def list_theory(name: str = "core.list", version: str = "1.0.0") -> Theory:
             ),
         ),
         schemes=(list_induction_scheme(),),
-        precedence={"append": 3, "length": 3, "cons": 2},
+        precedence={"append": 3, "length": 4, "cons": 2},
     )
 
 
@@ -715,6 +716,8 @@ class TheoryBuilder:
         self._lemmas: list[LemmaDecl] = []
         self._schemes: list[InductionScheme] = []
         self._precedence: Dict[str, int] = {}
+        self._assoc: list[str] = []
+        self._comm: list[str] = []
 
     def datatype(
         self,
@@ -737,7 +740,7 @@ class TheoryBuilder:
         self,
         name: str,
         signature: object,
-        equations: Sequence[Tuple[Term, ...]],
+        equations: Sequence[Tuple[Any, ...]],
         axiomatic: bool = False,
         precedence: Optional[int] = None,
     ) -> "TheoryBuilder":
@@ -757,9 +760,30 @@ class TheoryBuilder:
         return self
 
     def lemma(
-        self, name: str, clause: Clause, var: Optional[Var] = None, rewrite: bool = True
+        self,
+        name: str,
+        clause: Clause,
+        var: Optional[Var] = None,
+        rewrite: bool = True,
+        induction_depth: int = 1,
     ) -> "TheoryBuilder":
-        self._lemmas.append(LemmaDecl(name, clause, var, rewrite))
+        self._lemmas.append(
+            LemmaDecl(name, clause, var, rewrite, induction_depth=induction_depth)
+        )
+        return self
+
+    def scheme(self, scheme: InductionScheme) -> "TheoryBuilder":
+        """An extra induction scheme (datatypes get one automatically)."""
+
+        self._schemes.append(scheme)
+        return self
+
+    def assoc_comm(self, op: str) -> "TheoryBuilder":
+        """Normalize ``op`` modulo associativity and commutativity (justified
+        by this theory's lemmas of that shape, if any, otherwise axioms)."""
+
+        self._assoc.append(op)
+        self._comm.append(op)
         return self
 
     def build(self) -> Theory:
@@ -774,7 +798,27 @@ class TheoryBuilder:
             lemmas=tuple(self._lemmas),
             schemes=tuple(self._schemes),
             precedence=dict(self._precedence),
+            assoc=tuple(self._assoc),
+            comm=tuple(self._comm),
         )
+
+
+def signature_engine(*sources: "Theory | TheoryBuilder") -> Engine:
+    """An engine that knows the core theories' signatures and those of
+    ``sources`` (no rules installed): for parsing lemma statements while
+    building a theory."""
+
+    from .rewrite import builtin_rules
+
+    engine = make_engine(rules=builtin_rules())
+    for source in (nat_theory(), list_theory(), map_theory(), *sources):
+        theory = source.build() if isinstance(source, TheoryBuilder) else source
+        engine.sort_arities.update(theory.sort_arities)
+        for dt in theory.datatypes:
+            engine.sort_arities[dt.name] = len(dt.params)
+        for symbol, signature in theory.all_signatures().items():
+            engine.register_sort_signature(symbol, signature)
+    return engine
 
 
 def theory_from_module(module: ModuleType) -> Theory:
@@ -935,6 +979,16 @@ def _check_theory_install_conflicts(
             )
 
 
+def _has_induction_candidate(clause: Clause, engine: Engine) -> bool:
+    from .select_induction import choose_induction_var
+
+    try:
+        choose_induction_var(clause, engine)
+    except ValueError:
+        return False
+    return True
+
+
 def _preflight_engine(engine: Engine) -> Engine:
     """A throwaway copy of ``engine`` (own kernel link) for install checks."""
 
@@ -1032,7 +1086,14 @@ def _install_theory_impl(
     was_active = install_scope in env.active_scopes
     env.activate_scope(install_scope)
     for lemma in theory.lemmas:
-        result = prove(lemma.clause, engine, depth=lemma.depth, var=lemma.var)
+        result = prove(
+            lemma.clause,
+            engine,
+            depth=lemma.depth,
+            var=lemma.var,
+            auto_induction=lemma.var is None and _has_induction_candidate(lemma.clause, engine),
+            induction_depth=lemma.induction_depth,
+        )
         if not result or result.theorem is None:
             raise ValueError(
                 f"Theory {theory.name}: could not prove lemma {lemma.name} "

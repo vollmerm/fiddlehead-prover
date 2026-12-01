@@ -122,12 +122,15 @@ def _name_used(name: str, engine: Engine) -> bool:
 
 def _infer_term_sort_unsafe(term: Term, engine: Engine) -> Optional[str]:
     """Infer the sort of a term, returning None if it cannot be determined."""
-    try:
-        from .validation import infer_sort
+    from .syntax import TypeConst
+    from .validation import infer_type
 
-        return infer_sort(term, engine)
-    except Exception:
+    try:
+        inferred = infer_type(term, engine)
+    except ValueError:
         return None
+    # A variable's sort is a bare sort name; parameters are inferred.
+    return inferred.name if isinstance(inferred, TypeConst) else None
 
 
 def collect_rigid_terms(
@@ -301,6 +304,7 @@ def destructor_elim_clause(
                     and symbol not in base_symbols
                     and symbol not in _LOGICAL_SYMBOLS
                     and any(arg == var for arg in args)
+                    and _infer_term_sort_unsafe(term, engine) != "Bool"
                     and term not in seen
                 ):
                     seen.add(term)

@@ -648,6 +648,68 @@ def _ac_normalize_pf(
     )
 
 
+def _fully_bound(rule: "Rule", subst: Dict[Var, Term]) -> bool:
+    """Whether every variable of the rule's conditions is bound (rigid
+    variables count as bound), and the proof can be instantiated."""
+
+    if rule.proof is not None and not rule.proof.can_apply(subst):
+        return False
+    for left, right in rule.conditions:
+        for var in term_vars(left) | term_vars(right):
+            if var not in subst and var not in rule.rigid:
+                return False
+    return True
+
+
+def _match_modulo_comm(
+    pattern: Term, term: Term, subst: Dict[Var, Term], comm: set[str]
+) -> Iterator[Dict[Var, Term]]:
+    """All matches of ``pattern`` against ``term`` where arguments of
+    binary commutative symbols may be swapped."""
+
+    if isinstance(pattern, Var):
+        bound = subst.get(pattern)
+        if bound is None:
+            yield {**subst, pattern: term}
+        elif bound == term:
+            yield subst
+        return
+    assert isinstance(pattern, Fun)
+    if not isinstance(term, Fun) or term.symbol != pattern.symbol:
+        return
+    if len(term.args) != len(pattern.args):
+        return
+    orders = [term.args]
+    if pattern.symbol in comm and len(term.args) == 2 and term.args[0] != term.args[1]:
+        orders.append((term.args[1], term.args[0]))
+    for args in orders:
+        partial: list[Dict[Var, Term]] = [subst]
+        for p, t in zip(pattern.args, args):
+            partial = [m for current in partial for m in _match_modulo_comm(p, t, current, comm)]
+            if not partial:
+                break
+        yield from partial
+
+
+def _comm_bridge(bridge: KernelBridge, config: EngineConfig, term: Term, target: Term) -> Pf:
+    """``term = target`` where they differ by swapping arguments of
+    commutative symbols."""
+
+    if term == target:
+        return bridge.refl(term)
+    assert isinstance(term, Fun) and isinstance(target, Fun)
+    if term.symbol in config.comm and len(term.args) == 2 and (
+        term.args[0] == target.args[1] or term.args[1] == target.args[0]
+    ):
+        swapped = Fun(term.symbol, (term.args[1], term.args[0]))
+        step = bridge.ac_step(term.symbol, term, swapped, comm=True)
+        return pf_trans(step, _comm_bridge(bridge, config, swapped, target))
+    return bridge.cong(
+        term.symbol,
+        [_comm_bridge(bridge, config, a, b) for a, b in zip(term.args, target.args)],
+    )
+
+
 def is_ground(term: Term) -> bool:
     """Return ``True`` when ``term`` contains no variables."""
 
@@ -803,6 +865,9 @@ class Engine:
                 check_rule_decreasing(rule, self.config, rule.name or f"rule[{index}]")
         self._fired: list[Rule] = []
         self._normalize_depth = 0
+        self._condition_ok: Dict[Tuple[Term, Term], Pf] = {}
+        self._condition_failed: set[Tuple[Term, Term, int]] = set()
+        self._condition_stack: set[Tuple[Term, Term]] = set()
 
     @property
     def logic(self) -> "LogicEnv":
@@ -929,7 +994,7 @@ class Engine:
         try:
             proofs: list[Pf] = []
             for left, right in conditions:
-                proof = self.holds(apply_subst(left, subst), apply_subst(right, subst))
+                proof = self._condition(apply_subst(left, subst), apply_subst(right, subst))
                 if proof is None:
                     return None
                 proofs.append(proof)
@@ -938,14 +1003,73 @@ class Engine:
             self._backchain_depth -= 1
             self.memo = saved_memo
 
+    def _condition(self, left: Term, right: Term) -> Optional[Pf]:
+        """``holds`` for a rule condition, cached: successes always, failures
+        per backchain depth; a condition already being relieved further up
+        fails (it would only loop)."""
+
+        key = (left, right)
+        found = self._condition_ok.get(key)
+        if found is not None:
+            return found
+        failed_key = (left, right, self._backchain_depth)
+        if failed_key in self._condition_failed or key in self._condition_stack:
+            return None
+        self._condition_stack.add(key)
+        try:
+            proof = self.holds(left, right)
+        finally:
+            self._condition_stack.discard(key)
+        if proof is None:
+            self._condition_failed.add(failed_key)
+        else:
+            self._condition_ok[key] = proof
+        return proof
+
     def rewrite_once(self, term: Term, rule: Rule) -> Optional[Tuple[Term, Pf]]:
-        """Apply one rule instance at the term root, if possible."""
+        """Apply one rule instance at the term root, if possible.
+
+        Matching is first syntactic; if that fails (or the instance's
+        conditions fail) and the rule's left-hand side uses a commutative
+        symbol, matches modulo commutativity are tried, with the reordering
+        justified by an AC step.
+        """
 
         subst = match_rule(rule, term)
-        if subst is None:
+        if subst is not None:
+            found = self._apply_instance(term, rule, subst, None)
+            if found is not None:
+                return found
+        comm = self.config.comm
+        if not comm or not (_symbols_of(rule.lhs) & comm):
             return None
-        if rule.proof is not None and not rule.proof.can_apply(subst):
-            return None
+        initial: Dict[Var, Term] = {v: v for v in rule.rigid}
+        for alt in _match_modulo_comm(rule.lhs, term, initial, comm):
+            if subst is not None and alt == subst:
+                continue
+            instance = apply_subst(rule.lhs, alt)
+            found = self._apply_instance(term, rule, alt, instance)
+            if found is not None:
+                return found
+        return None
+
+    def _apply_instance(
+        self,
+        term: Term,
+        rule: Rule,
+        subst: Dict[Var, Term],
+        instance: Optional[Term],
+    ) -> Optional[Tuple[Term, Pf]]:
+        """Apply ``rule`` at ``subst``; ``instance`` (if given) is the rule's
+        instantiated left-hand side, equal to ``term`` modulo commutativity."""
+
+        if not _fully_bound(rule, subst):
+            bound = self._bind_from_context(rule, subst)
+            if bound is None:
+                if rule.proof is not None and not rule.proof.can_apply(subst):
+                    return None
+            else:
+                subst = bound
         condition_proofs: list[Pf] = []
         if rule.conditions:
             found = self.conditions_hold(rule.conditions, subst)
@@ -953,7 +1077,10 @@ class Engine:
                 return None
             condition_proofs = found
         new_term = apply_subst(rule.rhs, subst)
-        proof = self.bridge.rule_step(rule, subst, condition_proofs, term, new_term)
+        lhs = term if instance is None else instance
+        proof = self.bridge.rule_step(rule, subst, condition_proofs, lhs, new_term)
+        if instance is not None:
+            proof = pf_trans(_comm_bridge(self.bridge, self.config, term, instance), proof)
         if not rule.conditions and not rule.skip_decrease_check:
             symbol = getattr(term, "symbol", None)
             ac_symbols = self.config.assoc | self.config.comm
@@ -966,6 +1093,44 @@ class Engine:
             self.trace.add(term, new_term, rule)
         self._fired.append(rule)
         return new_term, proof
+
+    def _bind_from_context(
+        self, rule: Rule, subst: Dict[Var, Term]
+    ) -> Optional[Dict[Var, Term]]:
+        """Bind a hypothesis rule's variables that its left-hand side does
+        not determine by matching its conditions against context facts.
+
+        For an IH ``forall y z. leq(x, y) = true, leq(y, z) = true ->
+        leq(x, z) = true`` used on ``leq(x, c)``, ``y`` is found from a
+        context assumption ``leq(x, b) = true``.
+        """
+
+        facts: list[Tuple[Term, Term]] = list(
+            self.ctx.substitutions + self.ctx.ground_equalities + self.ctx.rewrite_equalities
+        )
+        facts += [(App("eq", l, r), false) for l, r in self.ctx.disequalities]
+
+        def search(index: int, current: Dict[Var, Term]) -> Optional[Dict[Var, Term]]:
+            if _fully_bound(rule, current):
+                return current
+            if index >= len(rule.conditions):
+                return None
+            cond_left, cond_right = rule.conditions[index]
+            unbound = (term_vars(cond_left) | term_vars(cond_right)) - set(current)
+            if not unbound:
+                return search(index + 1, current)
+            for fact_left, fact_right in facts:
+                for left, right in ((fact_left, fact_right), (fact_right, fact_left)):
+                    found = match(cond_left, left, dict(current))
+                    if found is not None:
+                        found = match(cond_right, right, found)
+                    if found is not None:
+                        result = search(index + 1, found)
+                        if result is not None:
+                            return result
+            return search(index + 1, current)
+
+        return search(0, dict(subst))
 
     def rewrite_term(self, term: Term) -> Tuple[Term, Pf]:
         """Rewrite one normalization step after recursively rewriting children."""
@@ -1127,6 +1292,8 @@ class Engine:
         saved_memo = None if ctx.is_empty() else self.memo
         self.ctx = ctx
         self.eq_classes = None
+        saved_caches = (self._condition_ok, self._condition_failed)
+        self._condition_ok, self._condition_failed = {}, set()
         if saved_memo is not None:
             self.memo = {}
         try:
@@ -1134,6 +1301,7 @@ class Engine:
         finally:
             self.ctx = saved_ctx
             self.eq_classes = saved_eq
+            self._condition_ok, self._condition_failed = saved_caches
             if saved_memo is not None:
                 self.memo = saved_memo
 
@@ -1145,6 +1313,8 @@ class Engine:
         saved_memo = None if ctx.is_empty() else self.memo
         self.ctx = ctx
         self.eq_classes = None
+        saved_caches = (self._condition_ok, self._condition_failed)
+        self._condition_ok, self._condition_failed = {}, set()
         if saved_memo is not None:
             self.memo = {}
         try:
@@ -1152,6 +1322,7 @@ class Engine:
         finally:
             self.ctx = saved_ctx
             self.eq_classes = saved_eq
+            self._condition_ok, self._condition_failed = saved_caches
             if saved_memo is not None:
                 self.memo = saved_memo
 
@@ -1213,6 +1384,8 @@ class Engine:
             check_rule_decreasing(rule, self.config, rule.name or f"rule[{index}]")
         self.rules = list(rules)
         self.index = RuleIndex(self.rules)
+        self._condition_ok = {}
+        self._condition_failed = set()
         self.memo = {}
         self.eq_classes = None
         self.ground_cache.clear()

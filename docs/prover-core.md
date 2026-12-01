@@ -180,7 +180,7 @@ a waterfall over that clause:
 3. close branches whose assumptions are contradictory (an assumption equating
    distinct constructors, or a disequality whose sides are equal); they hold
    vacuously
-4. split `if(...)` terms into branches
+4. split on an `if(...)` term, at the top of the goal or nested inside it
 5. decompose connectives: `implies(a, b)` assumes `a` and proves `b`,
    `and(a, b)` proves both, `or(a, b)` assumes `a` is false and proves `b`,
    and `not(a)` proves `a = false`
@@ -195,6 +195,21 @@ Branching follows two rules:
 - `if(eq(a, b), t, e)` adds `a = b` to the then-branch and `a != b` to the
   else-branch
 - a general boolean `if(c, t, e)` adds `c = true` or `c = false`
+
+Simplification also tidies the assumptions. It breaks Boolean ones into
+literals: `and(a, b) = true` gives `a = true` and `b = true`;
+`eq(l, r) = true` gives `l = r`; `eq(l, r) = false` gives the disequality
+`l != r`; `C(a) = C(b)` gives `a = b`. It then simplifies each compound
+assumption using the others, so a case split's `c = true` can reduce an
+assumption `if(c, x, y) = true`. When induction is not available (inside an
+induction step, say), the waterfall tries case analysis on a variable that
+blocks a definition from unfolding, such as `z` in `leq(S(x), z)`. It does
+this at most twice along a path.
+
+Rule application matches modulo commutativity of `add`/`mul` when plain
+matching fails (the swap is a kernel AC step). It also binds variables that
+occur only in a rule's conditions by matching those conditions against the
+assumptions, as for the IH of `leq-trans`.
 
 Goals can be written as text with `parse("x = 0 ==> add(x, y) = y", engine)`
 (see the public API guide); `==>`, `/\`, `\/` and `~` build the connectives.
@@ -222,7 +237,8 @@ speculation cannot prove anything false.
 
 ## 8. Induction
 
-Induction is explicit. The engine's `InductionScheme`s are used to pick a
+Induction is explicit (`arbitrary=` in sessions adds more generalized
+variables). The engine's `InductionScheme`s are used to pick a
 variable; the cases themselves come from the kernel, which knows each
 datatype's constructors:
 
@@ -236,13 +252,14 @@ datatype's constructors:
 For a clause `H |- G` and induction variable `x`, the induction motive is
 `P(x) = forall y. (H_x -> G)`:
 
-- `H_x` are the assumptions and disequalities that mention `x`. They become
-  *conditions* of the IH, instantiated at the recursive argument, so the IH
-  only fires once they are re-established.
-- Variables that occur in any assumption stay fixed (`Rule.rigid`).
-- Variables that occur only in the goal (`y`) are generalized. In the IH they
+- `H_x` are the assumptions and disequalities that mention `x` or a
+  generalized variable. They become *conditions* of the IH, instantiated at
+  the recursive argument, so the IH only fires once they are re-established.
+- Variables of other induction hypotheses stay fixed (`Rule.rigid`).
+- All other variables of the clause (`y`) are generalized. In the IH they
   are bound (`⋆0`, `⋆1`, ...) and act as pattern variables, so the IH can be
-  used at a different `y` than the conclusion's.
+  used at a different `y` than the conclusion's. Assumptions mentioning them
+  become IH premises.
 - The constructor arguments (`x_S_0`, `xs_cons_1`, ...) are fresh and rigid.
   The IH is about the recursive ones only.
 - IHs that mention `x` are dropped first (weakening is always sound).

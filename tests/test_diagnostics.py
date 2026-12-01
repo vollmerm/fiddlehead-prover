@@ -149,8 +149,12 @@ def test_declarations_and_lemma():
 
 def test_lemma_orientation_error_names_the_fix():
     engine = _engine()
-    with pytest.raises(ValueError, match=r"precedence\['length'\] = 4"):
-        lemma(engine, "len-app", "length(append(xs, ys)) = add(length(xs), length(ys))")
+    x = V("x", "Nat")
+    f, g = fn("f"), fn("g")
+    define(engine, "f", (["Nat"], "Nat"), [(f(x), S(x))])
+    define(engine, "g", (["Nat"], "Nat"), [(g(x), S(x))])
+    with pytest.raises(ValueError, match=r"precedence\['f'\] = 4"):
+        lemma(engine, "f-g", "f(x) = g(x)")
 
 
 def test_theory_builder():

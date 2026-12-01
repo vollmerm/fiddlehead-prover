@@ -1,0 +1,109 @@
+# The library: theories, IMP, and Hoare logic
+
+`fiddlehead.lib` and `fiddlehead.lang` hold a small library of theories
+built entirely from kernel declarations: datatypes, structural definitions,
+and lemmas that the prover proves when the theory is installed. **The library
+introduces no axioms.** Everything proved with it, including program
+correctness, is an axiom-free kernel theorem.
+
+```python
+from fiddlehead import *
+from fiddlehead.lib import install_library
+
+engine = make_engine(rules=builtin_rules())
+install_library(engine, "lib.list", "lang.assn")   # dependencies come first
+```
+
+| Library | Contents |
+| --- | --- |
+| `lib.nat` | `sub` (truncated), `leq`, `lt`; lemmas: `mul` comm/assoc/distributivity (and AC normalization of `mul`), `sub-add`, `leq-refl`, `leq-trans`, `leq-antisym`, `leq-total`, `leq-sub`, ... |
+| `lib.bool` | Boolean lemmas (`not-not`, De Morgan, ...) and case analysis on `Bool` |
+| `lib.list` | `rev`, `itrev`, `snoc`, `nth`; lemmas: `append-assoc`, `rev-append`, `rev-rev`, `length-rev`, `itrev-rev`, ... |
+| `lib.state` | program states: `Map(Nat, Nat)` with `lookup` (default `0`) and `put`; `lookup-put-same`, `lookup-put-other` |
+| `lang.imp` | the IMP language and its semantics (below) |
+| `lang.assn` | assertions over IMP states, substitution, and the substitution lemma |
+
+## IMP
+
+```text
+AExp ::= anum(n) | avar(x) | aplus(a, a) | aminus(a, a) | atimes(a, a)
+BExp ::= btrue | bfalse | bnot(b) | band(b, b) | ble(a, a) | beq(a, a)
+Com  ::= skip | assign(x, a) | seq(c, c) | cif(b, c, c) | cwhile(b, c)
+```
+
+Variables are numbered (`avar(0)`, `avar(S(0))`, ...). The semantics is
+*fuel-indexed*: `exec_s(n, c, s)` is the final state and `halts(n, c, s)`
+says whether `n` steps of fuel were enough. Both are structurally recursive
+on `n`, so the kernel accepts them as definitions. Nothing about how programs
+run is assumed, in contrast to asserting a non-terminating `while`
+unfolding. `exec(n, c, s)` returns `some(state)` or `none`.
+
+```python
+program = seq(assign(x, anum(3)), assign(y, aplus(avar(x), avar(x))))
+normalize(exec_(fuel, program, Const("empty")), engine)   # some(put(put(empty, ...)))
+```
+
+Proved meta-theorems:
+
+- `exec-mono`: `halts(n, c, s) = true |- exec_s(add(n, k), c, s) = exec_s(n, c, s)`
+- `halts-mono`: `halts(n, c, s) = true |- halts(add(n, k), c, s) = true`
+- `determinism(engine)`: `halts(n, c, s) = true, halts(m, c, s) = true |-
+  exec_s(n, c, s) = exec_s(m, c, s)`, derived from `exec-mono` and
+  commutativity of `add` by kernel rules only.
+
+## Assertions
+
+`Assn ::= atrue | afalse | aand | anot | aimp | abool(b) | aleq(a, a) | aeq(a, a)`,
+with `holds(A, s)`. `subst_assn(A, x, a)` substitutes an expression for a
+program variable, and the substitution lemma
+`holds(subst_assn(A, x, a), s) = holds(A, put(s, x, eval_a(a, s)))` is proved
+by induction.
+
+## Hoare logic (`fiddlehead.hoare`)
+
+A triple `{P} c {Q}` is the kernel theorem
+
+```text
+halts(n, c, s) = true, holds(P, s) = true |- holds(Q, exec_s(n, c, s)) = true
+```
+
+(partial correctness: if `c` terminates from a state satisfying `P`, the
+final state satisfies `Q`). `Triple(pre, cmd, post, theorem)` checks that its
+theorem has that conclusion and no other hypotheses.
+
+The rules are *derived rules* in the LCF sense. Each of skip, assign, seq,
+if, and while is proved once, by the prover, as a generic theorem over
+assertion and command variables. Its premises are schematic hypotheses such as
+`forall n s. halts(n, c1, s) = true /\ holds(P, s) = true -> holds(Q,
+exec_s(n, c1, s)) = true`. Applying a rule instantiates that theorem and
+discharges the premises with the premise triples by kernel `cut`. The while
+rule is proved by induction on the fuel, with the body's triple as a
+schematic hypothesis. Consequence is `inst` plus `cut` with entailment
+theorems.
+
+```python
+hl = hoare_logic(engine)
+hl.skip(Q)                       # {Q} skip {Q}
+hl.assign(Q, x, a)               # {subst_assn(Q, x, a)} x := a {Q}
+hl.seq(t1, t2)                   # {P} c1; c2 {R}
+hl.if_(b, P, t_then, t_else)     # needs {P /\ b} c1 {Q} and {P /\ ~b} c2 {Q}
+hl.while_(b, t_body)             # {I /\ b} c {I}  ==>  {I} while b c {I /\ ~b}
+hl.consequence(t, pre=P2, post=Q2)   # proves P2 ==> P and Q ==> Q2
+```
+
+## Verification conditions (`fiddlehead.vcg`)
+
+`verify(engine, pre, cmd, post, invariants)` computes weakest preconditions,
+proves the verification conditions with the prover, and assembles the
+triple. Loops need an invariant: `invariants` maps each `cwhile(b, c)` term
+to one. If a condition cannot be proved, `HoareError` carries the failure
+report (counterexample, stuck goals, lemma suggestions).
+
+```python
+loop = cwhile(bnot(beq(avar(x), anum(a))), assign(x, aplus(avar(x), anum(1))))
+triple = verify(engine, atrue, seq(assign(x, anum(0)), loop), aeq(avar(x), anum(a)),
+                {loop: atrue})
+assert triple.theorem.axioms == frozenset()
+```
+
+See `examples/verify_imp_programs.py`.

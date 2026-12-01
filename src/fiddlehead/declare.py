@@ -15,7 +15,7 @@ are chosen automatically so definitions rewrite left to right, signatures
 are registered at declaration time, and datatypes get an induction scheme.
 """
 
-from typing import Optional, Sequence, Tuple, Union
+from typing import Any, Optional, Sequence, Tuple, Union
 
 from .logic import kernel as K
 from .parse import parse_clause
@@ -77,7 +77,7 @@ def define(
     engine: Engine,
     name: str,
     signature: object,
-    equations: Sequence[Tuple[Term, ...]],
+    equations: Sequence[Tuple[Any, ...]],
     axiomatic: bool = False,
     precedence: Optional[int] = None,
     scope: str = "definitions",

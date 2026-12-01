@@ -126,13 +126,20 @@ def check_clause_theorem(clause: Clause, thm: K.Theorem) -> K.Theorem:
 
 
 def _discharge(thm: K.Theorem, derivations: Dict[Hyp, Pf]) -> K.Theorem:
-    """Cut every hypothesis of ``thm`` that has a derivation."""
+    """Cut every hypothesis of ``thm`` that has a derivation.
 
-    for hyp in sorted(thm.hyps, key=str):
-        proof = derivations.get(hyp)
-        if proof is not None and hyp in thm.hyps:
-            thm = K.cut(thm, hyp, force(proof))
+    A derivation may use hypotheses derived *earlier* in ``derivations``, so
+    they are cut latest first.
+    """
+
+    for hyp in reversed(list(derivations)):
+        if hyp in thm.hyps:
+            thm = K.cut(thm, hyp, force(derivations[hyp]))
     return thm
+
+
+def _discharger(derivations: Dict[Hyp, Pf]) -> Back:
+    return lambda thm: _discharge(thm, derivations)
 
 
 def _goal_back(goal_proof: Pf, derivations: Dict[Hyp, Pf]) -> Back:
@@ -331,27 +338,30 @@ def induction_step(
 ) -> Optional[Tuple[list[Clause], Combine, K.InductionPlan]]:
     """Structural induction on ``var`` (the kernel computes the cases).
 
-    The motive is ``forall y. (H_x -> goal)`` where ``H_x`` are the
-    assumptions and disequalities mentioning ``var`` and ``y`` are the
-    variables that occur only in the goal (they are generalized in the IH).
-    IHs mentioning ``var`` are dropped. ``arbitrary`` names more variables
-    to generalize (Isabelle's ``arbitrary:``); assumptions mentioning them
-    become IH conditions. Returns ``None`` when induction on ``var`` does not
-    apply.
+    The motive is ``forall y. (H_x -> goal)`` where ``y`` are all other
+    variables of the clause (except those of kept IHs) and ``H_x`` are the
+    assumptions and disequalities mentioning ``var`` or ``y``: they become
+    IH conditions. IHs mentioning ``var`` are dropped. ``arbitrary`` names
+    more variables to generalize (Isabelle's ``arbitrary:``). Returns
+    ``None`` when induction on ``var`` does not apply.
     """
 
     extra = {v for v in arbitrary if v != var}
     kept_ihs = tuple(ih for ih in clause.ihs if not _ih_mentions(ih, {var} | extra))
     base = replace(clause, ihs=kept_ihs)
-    hyp_vars: set[Var] = set()
-    for left, right in base.assumptions + base.disequalities:
-        hyp_vars |= term_vars(left) | term_vars(right)
+    # Generalize every other variable of the goal and its assumptions (the
+    # strongest IH): assumptions then become IH premises. Variables of kept
+    # IHs stay fixed (the kernel requires it).
+    ih_vars: set[Var] = set()
     for ih in kept_ihs:
         hyp = _ih_hyp(ih)
         if hyp is not None:
-            hyp_vars |= hyp.free_vars()
+            ih_vars |= hyp.free_vars()
+    clause_vars: set[Var] = set(term_vars(base.goal))
+    for left, right in base.assumptions + base.disequalities:
+        clause_vars |= term_vars(left) | term_vars(right)
     generalized = sorted(
-        {v for v in term_vars(base.goal) if v not in hyp_vars and v != var} | extra,
+        {v for v in clause_vars if v not in ih_vars and v != var} | (extra - ih_vars),
         key=lambda v: v.name,
     )
     target = clause_sequent(base)
@@ -390,6 +400,69 @@ def induction_step(
         return K.induct(plan, logic, list(thms))
 
     return branches, combine, plan
+
+
+def case_split_step(
+    clause: Clause, var: Var, engine: Engine
+) -> Optional[Tuple[list[Clause], Combine]]:
+    """Case analysis on a datatype variable: induction without using the
+    induction hypotheses."""
+
+    result = induction_step(clause, var, engine)
+    if result is None:
+        return None
+    branches, combine, _ = result
+    kept = set(clause.ihs)
+    stripped = [replace(b, ihs=tuple(ih for ih in b.ihs if ih in kept)) for b in branches]
+    return stripped, combine
+
+
+def _blocked_on(pattern: Term, term: Term) -> Optional[set[Var]]:
+    """Variables of ``term`` sitting where ``pattern`` has a constructor:
+    instantiating them could make ``pattern`` match. ``None`` on a clash."""
+
+    if isinstance(pattern, Var):
+        return set()
+    assert isinstance(pattern, Fun)
+    if isinstance(term, Var):
+        return {term}
+    assert isinstance(term, Fun)
+    if pattern.symbol != term.symbol or len(pattern.args) != len(term.args):
+        return None
+    out: set[Var] = set()
+    for p, t in zip(pattern.args, term.args):
+        found = _blocked_on(p, t)
+        if found is None:
+            return None
+        out |= found
+    return out
+
+
+def _blocked_vars(clause: Clause, engine: Engine) -> list[Var]:
+    """Variables that block a definitional rule (goal first, then
+    assumptions), in order of first occurrence."""
+
+    defined = engine.logic.definitions
+    terms: list[Term] = [clause.goal]
+    for left, right in clause.assumptions:
+        terms.extend((left, right))
+    out: list[Var] = []
+    for term in terms:
+        for sub in _subterms(term):
+            if not (isinstance(sub, Fun) and sub.symbol in defined):
+                continue
+            rules = engine.index.get(sub)
+            if any(match_rule(rule, sub) is not None for rule in rules):
+                continue
+            for rule in rules:
+                if not (isinstance(rule.lhs, Fun) and rule.lhs.symbol == sub.symbol):
+                    continue
+                blocked = _blocked_on(rule.lhs, sub)
+                if blocked:
+                    for var in sorted(blocked, key=lambda v: v.name):
+                        if var not in out:
+                            out.append(var)
+    return out
 
 
 def induction_branches(clause: Clause, var: Var, engine: Engine) -> list[Clause]:
@@ -443,6 +516,18 @@ def _simplify(
             current.disequalities, base_engine, derivations
         )
         ihs = current.ihs
+        literal_derivations: Dict[Hyp, Pf] = {}
+        assumptions, disequalities = _split_literals(
+            assumptions, disequalities, engine, literal_derivations
+        )
+        context_derivations: Dict[Hyp, Pf] = {}
+        assumptions = _contextual_assumptions(
+            assumptions, disequalities, ihs, engine, context_derivations
+        )
+        hyp_back = _compose(
+            _discharger(derivations),
+            _compose(_discharger(literal_derivations), _discharger(context_derivations)),
+        )
         stage_clause = Clause(assumptions, current.goal, disequalities, ihs)
         stages.append(("assumptions", stage_clause))
 
@@ -464,12 +549,174 @@ def _simplify(
                 stage_clause = Clause(assumptions, true, disequalities, ihs)
                 stages.append(("context-solved", stage_clause))
 
-        back = _compose(back, _goal_back(goal_proof, derivations))
+        back = _compose(back, _compose(hyp_back, _goal_back(goal_proof, {})))
         if clause_solved(stage_clause) or stage_clause == current:
             return stage_clause, back, stages
         current = stage_clause
 
     return current, back, stages
+
+
+_A = Var("prop_a", "Bool")
+_B = Var("prop_b", "Bool")
+
+
+def _literal_parts(left: Term, right: Term) -> Optional[list[Tuple[Term, Term, Eqn, Eqn]]]:
+    """Simpler literals implied by a Boolean assumption ``left = right``.
+
+    Returns ``(a, value, premise_pattern, concl_pattern)`` per part, where
+    the patterns over ``_A``/``_B`` give the propositional lemma.
+    """
+
+    if left in (true, false) and isinstance(right, Fun):
+        left, right = right, left
+    if right not in (true, false) or not isinstance(left, Fun):
+        return None
+    value = right
+    other = false if value == true else true
+    symbol, args = left.symbol, left.args
+    if symbol == "and" and value == true:
+        premise = Eqn(App("and", _A, _B), true)
+        return [(args[0], true, premise, Eqn(_A, true)), (args[1], true, premise, Eqn(_B, true))]
+    if symbol == "or" and value == false:
+        premise = Eqn(App("or", _A, _B), false)
+        return [(args[0], false, premise, Eqn(_A, false)), (args[1], false, premise, Eqn(_B, false))]
+    if symbol == "implies" and value == false:
+        premise = Eqn(App("implies", _A, _B), false)
+        return [(args[0], true, premise, Eqn(_A, true)), (args[1], false, premise, Eqn(_B, false))]
+    if symbol == "not":
+        return [(args[0], other, Eqn(App("not", _A), value), Eqn(_A, other))]
+    return None
+
+
+def _split_literals(
+    assumptions: Tuple[Tuple[Term, Term], ...],
+    disequalities: Tuple[Tuple[Term, Term], ...],
+    engine: Engine,
+    derivations: Dict[Hyp, Pf],
+) -> Tuple[Tuple[Tuple[Term, Term], ...], Tuple[Tuple[Term, Term], ...]]:
+    """Break Boolean assumptions into literals: ``and(a, b) = true`` gives
+    ``a = true`` and ``b = true``; ``eq(l, r) = true`` gives ``l = r`` and
+    ``eq(l, r) = false`` the disequality ``l != r``; likewise for ``or``,
+    ``not``, and ``implies``."""
+
+    from .certify import prop_lemma
+
+    logic = engine.logic
+    out: list[Tuple[Term, Term]] = []
+    diseqs = list(disequalities)
+    pending = list(assumptions)
+    while pending:
+        left, right = pending.pop(0)
+        source = Hyp.plain(Eqn(left, right))
+        flipped = left in (true, false) and isinstance(right, Fun)
+        lhs, value = (right, left) if flipped else (left, right)
+        if isinstance(lhs, Fun) and lhs.symbol == "eq" and value in (true, false):
+            a, b = lhs.args
+            oriented = _oriented_builder(logic, source, flipped)
+            if value == true:
+                derivations.setdefault(Hyp.plain(Eqn(a, b)), Pf(a, b, _eq_elim_of(oriented)))
+                pending.append((a, b))
+            else:
+                if (a, b) not in diseqs:
+                    diseqs.append((a, b))
+                derivations.setdefault(Hyp.plain(Eqn(lhs, false)), Pf(lhs, false, oriented))
+            continue
+        if (
+            isinstance(left, Fun)
+            and isinstance(right, Fun)
+            and left.symbol == right.symbol
+            and left.symbol in logic.constructors
+            and left.args
+        ):
+            # C(a..) = C(b..): the arguments are equal.
+            for index, (a, b) in enumerate(zip(left.args, right.args)):
+                if a == b:
+                    continue
+                derivations.setdefault(
+                    Hyp.plain(Eqn(a, b)), Pf(a, b, _injective_of(logic, source, index))
+                )
+                pending.append((a, b))
+            continue
+        parts = _literal_parts(left, right)
+        if parts is None:
+            if (left, right) not in out:
+                out.append((left, right))
+            continue
+        assert isinstance(lhs, Fun)
+        for term, part_value, premise, concl in parts:
+            subst: Dict[Var, Term] = {_A: lhs.args[0]}
+            if len(lhs.args) > 1:
+                subst[_B] = lhs.args[1]
+
+            def build(
+                premise: Eqn = premise,
+                concl: Eqn = concl,
+                subst: Dict[Var, Term] = subst,
+                s: Hyp = source,
+                f: bool = flipped,
+            ) -> K.Theorem:
+                lemma = K.inst(prop_lemma(logic, [premise], concl), subst)
+                return K.cut(lemma, Hyp.plain(premise.subst(subst)), _oriented_thm(logic, s, f))
+
+            derivations.setdefault(Hyp.plain(Eqn(term, part_value)), Pf(term, part_value, build))
+            pending.append((term, part_value))
+    return tuple(out), tuple(diseqs)
+
+
+def _injective_of(logic: K.LogicEnv, hyp: Hyp, index: int) -> Callable[[], K.Theorem]:
+    return lambda: K.injective(K.assume(logic, hyp), index)
+
+
+def _eq_elim_of(build: Callable[[], K.Theorem]) -> Callable[[], K.Theorem]:
+    return lambda: K.eq_elim(build())
+
+
+def _oriented_builder(
+    logic: K.LogicEnv, hyp: Hyp, flipped: bool
+) -> Callable[[], K.Theorem]:
+    return lambda: _oriented_thm(logic, hyp, flipped)
+
+
+def _oriented_thm(logic: K.LogicEnv, hyp: Hyp, flipped: bool) -> K.Theorem:
+    """``hyp |- l = r`` (or ``r = l`` when ``flipped``)."""
+
+    thm = K.assume(logic, hyp)
+    return K.sym(thm) if flipped else thm
+
+
+def _contextual_assumptions(
+    assumptions: Tuple[Tuple[Term, Term], ...],
+    disequalities: Tuple[Tuple[Term, Term], ...],
+    ihs: Tuple[Rule, ...],
+    engine: Engine,
+    derivations: Dict[Hyp, Pf],
+) -> Tuple[Tuple[Term, Term], ...]:
+    """Simplify each compound assumption using the others (processed in
+    order; earlier results serve as context for later ones). Assumptions
+    that become trivial are dropped."""
+
+    if len(assumptions) < 2:
+        return assumptions
+    out: list[Tuple[Term, Term]] = []
+    for index, (left, right) in enumerate(assumptions):
+        if isinstance(left, Var) or isinstance(right, Var):
+            out.append((left, right))
+            continue
+        others = tuple(out) + assumptions[index + 1 :]
+        local = engine.derive(_build_context(others, disequalities, ihs))
+        left_nf, left_pf = local.normalize_pf(left)
+        right_nf, right_pf = local.normalize_pf(right)
+        if left_nf == right_nf:
+            continue
+        if (left_nf, right_nf) == (left, right):
+            out.append((left, right))
+            continue
+        a, b, swapped = _oriented(left_nf, right_nf)
+        proof = pf_trans(pf_sym(left_pf), pf_trans(engine.bridge.assume(left, right), right_pf))
+        derivations.setdefault(Hyp.plain(Eqn(a, b)), pf_sym(proof) if swapped else proof)
+        out.append((a, b))
+    return tuple(out)
 
 
 def _normalize_with_rules_only(term: Term, engine: Engine) -> Term:
@@ -789,40 +1036,58 @@ def forward_chain_clause_pf(
     return out, _goal_back(engine.bridge.refl(clause.goal), derivations)
 
 
-def split_clause(clause: Clause) -> list[Clause]:
-    """Split ``if`` goals into branch obligations."""
+def _find_if(term: Term) -> Optional[Fun]:
+    """The outermost-leftmost ``if`` subterm with an undecided condition."""
 
-    match clause.goal:
-        case Fun("if", (cond, then_branch, else_branch)):
-            match cond:
-                case Fun("eq", (left, right)):
-                    return [
-                        replace(
-                            clause,
-                            assumptions=clause.assumptions + ((left, right),),
-                            goal=then_branch,
-                        ),
-                        replace(
-                            clause,
-                            goal=else_branch,
-                            disequalities=clause.disequalities + ((left, right),),
-                        ),
-                    ]
-                case _:
-                    return [
-                        replace(
-                            clause,
-                            assumptions=clause.assumptions + ((cond, true),),
-                            goal=then_branch,
-                        ),
-                        replace(
-                            clause,
-                            assumptions=clause.assumptions + ((cond, false),),
-                            goal=else_branch,
-                        ),
-                    ]
-        case _:
-            return [clause]
+    if isinstance(term, Fun):
+        if term.symbol == "if" and len(term.args) == 3 and term.args[0] not in (true, false):
+            return term
+        for arg in term.args:
+            found = _find_if(arg)
+            if found is not None:
+                return found
+    return None
+
+
+def split_clause(clause: Clause) -> list[Clause]:
+    """Split on an ``if`` in the goal (at the top or nested): one branch
+    assumes the condition and takes the then-part, the other assumes its
+    negation and takes the else-part."""
+
+    ite = _find_if(clause.goal)
+    if ite is None:
+        return [clause]
+    cond, then_branch, else_branch = ite.args
+    then_goal = _subst_term(clause.goal, ite, then_branch)
+    else_goal = _subst_term(clause.goal, ite, else_branch)
+    match cond:
+        case Fun("eq", (left, right)):
+            return [
+                replace(
+                    clause,
+                    assumptions=clause.assumptions + ((left, right),),
+                    goal=then_goal,
+                ),
+                replace(
+                    clause,
+                    goal=else_goal,
+                    disequalities=clause.disequalities + ((left, right),),
+                ),
+            ]
+    return [
+        replace(clause, assumptions=clause.assumptions + ((cond, true),), goal=then_goal),
+        replace(clause, assumptions=clause.assumptions + ((cond, false),), goal=else_goal),
+    ]
+
+
+def _replace_thm(logic: K.LogicEnv, term: Term, eqthm: K.Theorem) -> K.Theorem:
+    """``term = term[a := b]`` (every occurrence) from ``eqthm: a = b``."""
+
+    if term == eqthm.lhs:
+        return eqthm
+    if isinstance(term, Fun) and _term_contains(term, eqthm.lhs):
+        return K.cong(logic, term.symbol, [_replace_thm(logic, a, eqthm) for a in term.args])
+    return K.refl(logic, term)
 
 
 def split_combine(clause: Clause, engine: Engine) -> Combine:
@@ -830,8 +1095,9 @@ def split_combine(clause: Clause, engine: Engine) -> Combine:
 
     logic = engine.logic
     goal = clause.goal
-    assert isinstance(goal, Fun) and goal.symbol == "if"
-    cond, then_branch, else_branch = goal.args
+    ite = _find_if(goal)
+    assert ite is not None
+    cond, then_branch, else_branch = ite.args
     defs = logic.definition_theorems("if")
     x, y = Var("x"), Var("y")
 
@@ -841,7 +1107,7 @@ def split_combine(clause: Clause, engine: Engine) -> Combine:
             K.cong(logic, "if", [hyp, K.refl(logic, then_branch), K.refl(logic, else_branch)]),
             K.inst(defs[index], {x: then_branch, y: else_branch}),
         )
-        return K.trans(to_branch, thm)
+        return K.trans(_replace_thm(logic, goal, to_branch), thm)
 
     def combine(thms: Sequence[K.Theorem]) -> K.Theorem:
         on_true, on_false = thms
@@ -1168,7 +1434,10 @@ def _resolve_waterfall_induction_target(
     proof_node: Optional[ProofNode],
 ) -> tuple[Optional[Var], Optional[InductionScheme]]:
     if var is not None and scheme is not None:
-        return var, scheme
+        if var in set(_vars_in_clause(clause)):
+            return var, scheme
+        # The variable was consumed by an earlier induction or case split.
+        var = None
     if not auto_induction:
         return None, None
     try:
@@ -1297,6 +1566,7 @@ def _prove_with_waterfall_impl(
     destructor_elim: bool,
     auto_induction: bool,
     proof_node: Optional[ProofNode],
+    case_budget: int = 2,
 ) -> Optional[K.Theorem]:
     """Prove ``clause``; return its theorem or ``None``.
 
@@ -1314,6 +1584,7 @@ def _prove_with_waterfall_impl(
             destructor_elim,
             auto_induction,
             proof_node,
+            case_budget,
         )
     except NormalizationDiverged as exc:
         if str(exc) not in search.stats.divergences:
@@ -1335,6 +1606,7 @@ def _waterfall_node(
     destructor_elim: bool,
     auto_induction: bool,
     proof_node: Optional[ProofNode],
+    case_budget: int = 2,
 ) -> Optional[K.Theorem]:
     """Prove ``clause``; return its theorem or ``None``."""
 
@@ -1361,6 +1633,7 @@ def _waterfall_node(
             generalize=generalize,
             destructor_elim=destructor_elim,
             auto_induction=auto_induction,
+            case_budget=case_budget,
         )
         settings.update(overrides)
         return _prove_with_waterfall_impl(
@@ -1457,6 +1730,32 @@ def _waterfall_node(
     chosen_var, chosen_scheme = _resolve_waterfall_induction_target(
         simplified, engine, var, scheme, auto_induction, proof_node
     )
+
+    if (chosen_var is None or induction_depth <= 0) and case_budget > 0:
+        # No induction here: try case analysis on a variable that blocks a
+        # definition from unfolding (e.g. z in leq(S(x), z)).
+        for blocked in _blocked_vars(simplified, engine)[:2]:
+            cases = case_split_step(simplified, blocked, engine)
+            if cases is None:
+                continue
+            case_goals, case_combine = cases
+            case_node = _new_node("waterfall-cases", simplified, note=f"var={blocked.name}")
+            if proof_node is not None:
+                proof_node.children.append(case_node)
+            split_thms: list[K.Theorem] = []
+            for index, branch in enumerate(case_goals):
+                child = _new_node("waterfall-branch", branch, note=f"index={index}")
+                case_node.children.append(child)
+                case_thm = recurse(branch, child, depth - 1, case_budget=case_budget - 1)
+                if case_thm is None:
+                    break
+                split_thms.append(case_thm)
+            if len(split_thms) == len(case_goals):
+                result = succeed(lambda: simplify_back(case_combine(split_thms)))
+                case_node.solved = result is not None
+                if result is not None:
+                    return result
+            case_node.solved = False
     if chosen_var is not None and chosen_scheme is not None and induction_depth > 0:
         note = f"var={chosen_var.name}, scheme={chosen_scheme.name}"
         if destructor_elim:

@@ -108,25 +108,45 @@ Example proof tree output:
 
 ```text
 - prove [solved] :: depth=12 -> eq(append(append(xs, ys), zs), append(xs, append(ys, zs)))
-  - simplify -> eq(append(append(xs, ys), zs), append(xs, append(ys, zs)))
-  - induction [solved] :: var=xs, scheme=list -> eq(append(append(xs, ys), zs), append(xs, append(ys, zs)))
-    - induction-branch [solved] :: depth=12 -> eq(append(append(nil, ys), zs), append(nil, append(ys, zs)))
-      - simplify -> true
-    - induction-branch [solved] :: depth=12 -> eq(append(append(cons(xs_cons_arg_0, xs_ih_0), ys), zs), append(cons(xs_cons_arg_0, xs_ih_0), append(ys, zs)))
-      - simplify -> true
+  - waterfall-simplify -> eq(append(append(xs, ys), zs), append(xs, append(ys, zs)))
+  - waterfall-destructor-elim [failed] :: depth=11 -> eq(append(d_0, zs), d_1)
+    ...
+  - waterfall-induction [solved] :: var=xs, scheme=list -> eq(append(append(xs, ys), zs), append(xs, append(ys, zs)))
+    - waterfall-induction-branch [solved] :: depth=12 -> eq(append(append(nil, ys), zs), append(nil, append(ys, zs)))
+      - waterfall-simplify -> true
+    - waterfall-induction-branch [solved] :: depth=12 -> eq(append(append(cons(xs_cons_0, xs_cons_1), ys), zs), append(cons(xs_cons_0, xs_cons_1), append(ys, zs)))
+      - waterfall-simplify -> true
 ```
 
 The `examples` directory has a few larger scripts. For example:
 
 ```text
 $ python ./examples/prove_length_append.py
+|- length(append(xs, ys)) = add(length(xs), length(ys))
 - prove [solved] :: depth=14 -> eq(length(append(xs, ys)), add(length(xs), length(ys)))
-  - simplify -> eq(length(append(xs, ys)), add(length(xs), length(ys)))
-  - induction [solved] :: var=xs, scheme=list -> eq(length(append(xs, ys)), add(length(xs), length(ys)))
-    - induction-branch [solved] :: depth=14 -> eq(length(append(nil, ys)), add(length(nil), length(ys)))
-      - simplify -> true
-    - induction-branch [solved] :: depth=14 -> eq(length(append(cons(xs_cons_arg_0, xs_ih_0), ys)), add(length(cons(xs_cons_arg_0, xs_ih_0)), length(ys)))
-      - simplify -> true
+  - waterfall-simplify -> eq(length(append(xs, ys)), add(length(xs), length(ys)))
+  - waterfall-destructor-elim [solved] :: depth=13 -> eq(length(d_0), add(d_1, length(ys)))
+    - waterfall-simplify -> eq(length(d_0), add(length(ys), d_1))
+    - waterfall-induction [solved] :: var=xs, scheme=list -> eq(length(d_0), add(length(ys), d_1))
+      - waterfall-induction-branch [solved] :: depth=13 -> eq(length(d_0), add(length(ys), d_1))
+        - waterfall-simplify -> true
+      - waterfall-induction-branch [solved] :: depth=13 -> eq(length(d_0), add(length(ys), d_1))
+        - waterfall-simplify -> eq(length(d_0), add(length(ys), d_1))
+        - waterfall-cases [solved] :: on=d_0 -> eq(length(d_0), add(length(ys), d_1))
+          - waterfall-branch [solved] :: depth=12 -> eq(length(nil), add(length(ys), d_1))
+            - waterfall-simplify -> eq(0, add(length(ys), d_1))
+            - waterfall-contradiction -> eq(0, add(length(ys), d_1))
+          - waterfall-branch [solved] :: depth=12 -> eq(length(cons(d_0_cons_0, d_0_cons_1)), add(length(ys), d_1))
+            - waterfall-simplify -> eq(S(length(d_0_cons_1)), add(length(ys), d_1))
+            - waterfall-cases [failed] :: on=d_0_cons_1 -> eq(S(length(d_0_cons_1)), add(length(ys), d_1))
+              - waterfall-branch [failed] :: depth=11 -> eq(S(length(nil)), add(length(ys), d_1))
+                - waterfall-simplify -> eq(S(0), add(length(ys), d_1))
+            - waterfall-cases [solved] :: on=d_1 -> eq(S(length(d_0_cons_1)), add(length(ys), d_1))
+              - waterfall-branch [solved] :: depth=11 -> eq(S(length(d_0_cons_1)), add(length(ys), 0))
+                - waterfall-simplify -> eq(S(length(d_0_cons_1)), length(ys))
+                - waterfall-contradiction -> eq(S(length(d_0_cons_1)), length(ys))
+              - waterfall-branch [solved] :: depth=11 -> eq(S(length(d_0_cons_1)), add(length(ys), S(d_1_S_0)))
+                - waterfall-simplify -> true
 ```
 
 ## Installation

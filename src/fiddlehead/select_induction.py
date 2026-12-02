@@ -103,7 +103,37 @@ def _score_variable(var: Var, clause: Clause, engine: Engine) -> int:
     if _var_is_not_in_assumptions_only(var, clause):
         score += 3
 
+    # A goal with no recursive call to suggest an induction (``v1 = v2``)
+    # follows its hypotheses: induct on what they recurse on, e.g. the
+    # derivation ``d`` in ``evals(d, e, v1) = true``.
+    if not _recursion_vars(clause.goal, engine) and any(
+        var in _recursion_vars(term, engine) for pair in clause.assumptions for term in pair
+    ):
+        score += 20
+
     return score
+
+
+def _recursion_vars(term: Term, engine: Engine) -> Set[Var]:
+    """Variables at the recursion position of a call to a recursive
+    definition in ``term``."""
+
+    definitions = getattr(getattr(engine, "logic", None), "definitions", {})
+    found: Set[Var] = set()
+
+    def walk(sub: Term) -> None:
+        if isinstance(sub, Fun):
+            definition = definitions.get(sub.symbol)
+            position = definition.recursive_position if definition is not None else None
+            if position is not None and position < len(sub.args):
+                arg = sub.args[position]
+                if isinstance(arg, Var):
+                    found.add(arg)
+            for arg in sub.args:
+                walk(arg)
+
+    walk(term)
+    return found
 
 
 def _appears_in_conclusion(var: Var, clause: Clause) -> bool:

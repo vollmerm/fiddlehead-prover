@@ -1070,6 +1070,10 @@ class Engine:
         justified by an AC step.
         """
 
+        if isinstance(rule.lhs, Var) and rule.lhs not in rule.rigid:
+            # ``x -> r`` for an arbitrary ``x`` (e.g. the induction
+            # hypothesis ``t1 = t2 if ...``) would match terms of any sort.
+            return None
         subst = match_rule(rule, term)
         if subst is not None:
             found = self._apply_instance(term, rule, subst, None)

@@ -663,7 +663,9 @@ class _Elaborator:
         args: List[Term] = []
         for index, arg in enumerate(node.args):
             expected = self.sorts.hole_sorts(template, args)[index]
-            args.append(self.term(arg, expected, False))
+            # A numeral is coerced to the argument's sort (``assign(1, 2)``);
+            # names stay variables of the logic.
+            args.append(self.term(arg, expected, isinstance(arg, _Num)))
         return Fun(node.name, tuple(args))
 
     def op(self, node: _Op, expected: Optional[str]) -> Term:

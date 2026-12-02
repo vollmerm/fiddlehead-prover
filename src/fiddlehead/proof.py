@@ -636,6 +636,57 @@ def _substitution_back(
     return back
 
 
+def eliminate_constructor_equation(clause: Clause, engine: Engine) -> Optional[Tuple[Clause, Back]]:
+    """For a variable ``x`` with two assumptions ``x = C(y..)`` and
+    ``x = D(z..)`` (either way round; constructor patterns, built from
+    constructors and variables only, not containing ``x``): the clause with
+    ``x`` replaced by the first everywhere and that assumption dropped, and
+    how to get back. The other assumption then becomes ``C(y..) = D(z..)``:
+    a clash, or equations between the arguments.
+
+    This is what inverting two derivations about the same ``x`` produces
+    (``c = seq(c1, c2)`` and ``c = seq(c3, c4)``). A single such equation
+    is left to congruence closure, and equations from generalization
+    (``S(length(xs)) = d``) are not patterns."""
+
+    logic = engine.logic
+    constructors = logic.constructors
+
+    def pattern(term: Term) -> bool:
+        if isinstance(term, Var):
+            return True
+        return isinstance(term, Fun) and term.symbol in constructors and all(pattern(a) for a in term.args)
+
+    candidates: list[Tuple[Tuple[Term, Term], Var, Term]] = []
+    for pair in clause.assumptions:
+        left, right = pair
+        for var, term in ((right, left), (left, right)):
+            if isinstance(var, Var) and isinstance(term, Fun) and pattern(term):
+                if var not in term_vars(term):
+                    candidates.append((pair, var, term))
+    counts: Dict[Var, int] = {}
+    for _, var, _ in candidates:
+        counts[var] = counts.get(var, 0) + 1
+    for pair, var, term in candidates:
+        if counts[var] < 2:
+            continue
+        rest = replace(clause, assumptions=tuple(a for a in clause.assumptions if a != pair))
+        new_clause = substitute_clause(rest, {var: term})
+        back = _substitution_back(logic, rest, var, term, clause_vars(clause))
+        if pair == (term, var):
+            return new_clause, back
+
+        def flipped(thm: K.Theorem, back: Back = back, var: Var = var, term: Term = term) -> K.Theorem:
+            out = back(thm)
+            hyp = Hyp.plain(Eqn(term, var))
+            if hyp not in out.hyps:
+                return out
+            return K.cut(out, hyp, K.sym(K.assume(logic, Eqn(var, term))))
+
+        return new_clause, flipped
+    return None
+
+
 def _blocked_on(pattern: Term, term: Term, constructors: Container[str]) -> Optional[set[Term]]:
     """Subterms of ``term`` sitting where ``pattern`` has a constructor but
     ``term`` has a variable or a non-constructor term: instantiating them
@@ -1245,6 +1296,43 @@ def forward_chain_clause(clause: Clause, engine: Engine) -> Optional[Clause]:
     return None if result is None else result[0]
 
 
+def _forward_hypotheses(clause: Clause, engine: Engine) -> list[Tuple[Tuple[Term, Term], Pf]]:
+    """Conclusions of conditional hypotheses (induction hypotheses and
+    applied lemmas) whose conditions all match assumptions.
+
+    A hypothesis such as ``t1 = t2 if ceval(d, c, s, t1), ceval(d', c, s, t2)``
+    can't rewrite (its left-hand side is a variable); it is used forwards:
+    when both conditions are assumptions, ``t1 = t2`` (instantiated) is
+    added."""
+
+    out: list[Tuple[Tuple[Term, Term], Pf]] = []
+    assumptions = list(clause.assumptions)
+
+    def extend(
+        rule: Rule, conditions: Sequence[Tuple[Term, Term]], subst: Dict[Var, Term], proofs: list[Pf]
+    ) -> None:
+        if len(out) >= 20:
+            return
+        if not conditions:
+            if not rule_vars(rule) <= set(subst):
+                return
+            left, right = apply_subst(rule.lhs, subst), apply_subst(rule.rhs, subst)
+            out.append(((left, right), engine.bridge.rule_step(rule, subst, proofs, left, right)))
+            return
+        (cond_left, cond_right), rest = conditions[0], conditions[1:]
+        for hyp_left, hyp_right in assumptions:
+            found = match(cond_left, hyp_left, dict(subst))
+            if found is not None:
+                found = match(cond_right, hyp_right, found)
+            if found is not None:
+                extend(rule, rest, found, proofs + [engine.bridge.assume(hyp_left, hyp_right)])
+
+    for rule in clause.ihs:
+        if rule.conditions:
+            extend(rule, rule.conditions, {v: v for v in rule.rigid}, [])
+    return out
+
+
 def forward_chain_clause_pf(
     clause: Clause, engine: Engine
 ) -> Optional[Tuple[Clause, Back]]:
@@ -1255,15 +1343,21 @@ def forward_chain_clause_pf(
     """
 
     theory = engine.theory
-    if theory is None:
-        return None
-    entries = theory.list_named_rule_entries(rule_class=RuleClass.FORWARD_CHAINING)
-    if not entries:
-        return None
+    entries = (
+        theory.list_named_rule_entries(rule_class=RuleClass.FORWARD_CHAINING)
+        if theory is not None
+        else {}
+    )
 
     seen = set(clause.assumptions)
     additions: list[tuple[Term, Term]] = []
     derivations: Dict[Hyp, Pf] = {}
+    for pair, proof in _forward_hypotheses(clause, engine):
+        if pair[0] == pair[1] or pair in seen:
+            continue
+        seen.add(pair)
+        additions.append(pair)
+        derivations[Hyp.plain(Eqn(*pair))] = proof
     targets = [clause.goal]
     for left, right in clause.assumptions:
         targets.extend((left, right))
@@ -1924,6 +2018,21 @@ def _waterfall_node(
         if proof_node is not None:
             proof_node.children.append(_new_node("waterfall-contradiction", simplified))
         return succeed(lambda: simplify_back(contradiction()))
+
+    eliminated = eliminate_constructor_equation(simplified, engine)
+    if eliminated is not None:
+        # x = C(..): replace x by C(..) everywhere (as case analysis does).
+        elim_clause, elim_back = eliminated
+        elim_node = _new_node("waterfall-substitute", elim_clause)
+        if proof_node is not None:
+            proof_node.children.append(elim_node)
+        elim_thm = recurse(elim_clause, elim_node, depth - 1)
+        if elim_thm is not None:
+            result = succeed(lambda: simplify_back(elim_back(elim_thm)))
+            if result is not None:
+                return result
+        # Substituting can remove a variable a later induction needs: go on
+        # with the clause as it was.
 
     branches = split_clause(simplified)
     if len(branches) > 1:

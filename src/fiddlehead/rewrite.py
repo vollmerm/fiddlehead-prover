@@ -268,7 +268,33 @@ def _prec(config: EngineConfig, symbol: str) -> int:
     return config.precedence.get(symbol, 0)
 
 
-def _lpo_greater(config: EngineConfig, left: Term, right: Term) -> bool:
+def _lpo_greater(
+    config: EngineConfig,
+    left: Term,
+    right: Term,
+    memo: Optional[Dict[Tuple[int, int], bool]] = None,
+) -> bool:
+    """Whether ``left`` is greater than ``right`` in the term order.
+
+    Results for pairs of subterms are remembered for the duration of one
+    top-level comparison (keyed by object identity: the subterms stay
+    alive until it returns). Without that, comparing terms such as deep
+    unary numerals under ``mul`` takes exponential time."""
+
+    if memo is None:
+        memo = {}
+    key = (id(left), id(right))
+    cached = memo.get(key)
+    if cached is not None:
+        return cached
+    result = _lpo_greater_step(config, left, right, memo)
+    memo[key] = result
+    return result
+
+
+def _lpo_greater_step(
+    config: EngineConfig, left: Term, right: Term, memo: Dict[Tuple[int, int], bool]
+) -> bool:
     if left is right:
         return False
 
@@ -279,20 +305,20 @@ def _lpo_greater(config: EngineConfig, left: Term, right: Term) -> bool:
             return False
         case Fun(left_symbol, left_args), Fun(right_symbol, right_args):
             if any(
-                _lpo_greater(config, arg, right) or arg is right for arg in left_args
+                _lpo_greater(config, arg, right, memo) or arg is right for arg in left_args
             ):
                 return True
             if _prec(config, left_symbol) > _prec(config, right_symbol) and all(
-                _lpo_greater(config, left, arg) for arg in right_args
+                _lpo_greater(config, left, arg, memo) for arg in right_args
             ):
                 return True
             if left_symbol == right_symbol:
                 for left_arg, right_arg in zip(left_args, right_args):
                     if left_arg is right_arg:
                         continue
-                    if _lpo_greater(config, left_arg, right_arg):
+                    if _lpo_greater(config, left_arg, right_arg, memo):
                         return True
-                    if _lpo_greater(config, right_arg, left_arg):
+                    if _lpo_greater(config, right_arg, left_arg, memo):
                         return False
     return False
 

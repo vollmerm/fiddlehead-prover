@@ -34,12 +34,17 @@ LEMMAS = [
     ("leq-trans", "leq(x, y) = true, leq(y, z) = true |- leq(x, z) = true", False),
     ("leq-antisym", "leq(x, y) = true, leq(y, x) = true |- x = y", False),
     ("leq-sub", "leq(y, x) = true |- add(sub(x, y), y) = x", True),
+    ("leq-succ-right", "leq(x, y) = true |- leq(x, S(y)) = true", True),
+    ("lt-irrefl", "lt(x, x) = false", True),
+    ("lt-leq", "lt(x, y) = true |- leq(x, y) = true", False),
+    ("leq-sub-add", "leq(x, y) = true |- add(x, sub(y, x)) = y", False),
+    ("sub-sub", "sub(sub(x, y), z) = sub(x, add(y, z))", True),
     # Last: as a conditional rule it changes how later proofs search.
     ("leq-total", "leq(x, y) = false |- leq(y, x) = true", True),
 ]
 
 
-def nat_lib(name: str = "lib.nat", version: str = "1.0.0") -> Theory:
+def nat_lib(name: str = "lib.nat", version: str = "1.1.0") -> Theory:
     """The ``lib.nat`` theory (needs ``core.nat``)."""
 
     x, y = V("nat_lib_x", "Nat"), V("nat_lib_y", "Nat")

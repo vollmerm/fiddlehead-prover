@@ -15,9 +15,16 @@ from ..theory import Theory, install_theory, list_theory, map_theory, nat_theory
 
 
 def _registry() -> Dict[str, Tuple[Tuple[str, ...], Callable[[], Optional[Theory]]]]:
+    from .arith import arith_lib
+    from .bag import bag_lib
     from .bool import bool_lib
     from .list import list_lib
+    from .maps import map_lib
     from .nat import nat_lib
+    from .option import option_lib
+    from .prod import prod_lib
+    from .sets import set_lib
+    from .sort import sort_lib
     from .state import state_lib
     from ..lang.assertions import assertion_theory
     from ..lang.imp import imp_theory
@@ -29,7 +36,14 @@ def _registry() -> Dict[str, Tuple[Tuple[str, ...], Callable[[], Optional[Theory
         "core.map": ((), map_theory),
         "lib.bool": ((), bool_lib),
         "lib.nat": (("core.nat",), nat_lib),
-        "lib.list": (("lib.nat", "core.list"), list_lib),
+        "lib.arith": (("lib.nat",), arith_lib),
+        "lib.list": (("lib.nat", "lib.bool", "core.list"), list_lib),
+        "lib.option": (("core.map",), option_lib),
+        "lib.prod": (("lib.arith", "core.list"), prod_lib),
+        "lib.sort": (("lib.list", "lib.bool"), sort_lib),
+        "lib.bag": (("lib.list",), bag_lib),
+        "lib.set": (("lib.list", "lib.bool"), set_lib),
+        "lib.map": (("lib.option", "lib.nat"), map_lib),
         "lib.state": (("lib.nat", "core.map"), state_lib),
         "lang.imp": (("lib.nat", "lib.state", "lib.bool"), imp_theory),
         "lang.assn": (("lang.imp",), assertion_theory),

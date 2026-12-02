@@ -404,7 +404,7 @@ It supports:
 A `Theory` declares `datatypes` (`DatatypeDecl`), `definitions`
 (`DefinitionDecl`), uninterpreted symbols (`sort_signatures`), asserted
 `rules` (each a tracked axiom), and `lemmas` (`LemmaDecl`, proved by the
-waterfall at install time). The builtin `nat`, `list`, `map`, and `tree`
+waterfall at install time, or by the tactic in its `proof` field). The builtin `nat`, `list`, `map`, and `tree`
 theories are definitional, so proofs about them need no axioms. `int_theory`
 is axiomatic, because integers as pairs `zint(a, b)` form a quotient, not a
 free datatype.

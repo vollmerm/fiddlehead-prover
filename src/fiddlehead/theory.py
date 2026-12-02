@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from fnmatch import fnmatch
 from types import ModuleType
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from .syntax import TypeTerm
 
@@ -143,6 +143,8 @@ class LemmaDecl:
     """A lemma proved (by the waterfall) when the theory is installed.
 
     ``rewrite`` registers it as a rewrite rule oriented by the term order.
+    ``proof``, a tactic (see :mod:`fiddlehead.tactics`), proves it in a
+    proof session instead, for lemmas the waterfall doesn't find.
     """
 
     name: str
@@ -151,6 +153,7 @@ class LemmaDecl:
     rewrite: bool = True
     depth: int = 12
     induction_depth: int = 1
+    proof: Optional[Callable[[Any], None]] = None
 
 
 @dataclass(frozen=True)
@@ -784,9 +787,10 @@ class TheoryBuilder:
         var: Optional[Var] = None,
         rewrite: bool = True,
         induction_depth: int = 1,
+        proof: Optional[Callable[[Any], None]] = None,
     ) -> "TheoryBuilder":
         self._lemmas.append(
-            LemmaDecl(name, clause, var, rewrite, induction_depth=induction_depth)
+            LemmaDecl(name, clause, var, rewrite, induction_depth=induction_depth, proof=proof)
         )
         return self
 
@@ -1156,19 +1160,8 @@ def _install_theory_impl(
     was_active = install_scope in env.active_scopes
     env.activate_scope(install_scope)
     for lemma in theory.lemmas:
-        result = prove(
-            lemma.clause,
-            engine,
-            depth=lemma.depth,
-            var=lemma.var,
-            induction_depth=lemma.induction_depth,
-        )
-        if not result or result.theorem is None:
-            raise ValueError(
-                f"Theory {theory.name}: could not prove lemma {lemma.name} "
-                f"({result.reason})."
-            )
-        env.register_lemma(Lemma(lemma.name, result.theorem))
+        theorem = _prove_lemma(theory.name, lemma, engine)
+        env.register_lemma(Lemma(lemma.name, theorem))
         if lemma.rewrite:
             env.register_lemma_rewrite(
                 lemma.name,
@@ -1205,6 +1198,37 @@ def _install_theory_impl(
             env.activate_scope(scope)
     engine.installed_theories[theory.name] = theory.version
     return activated
+
+
+def _prove_lemma(theory_name: str, lemma: LemmaDecl, engine: Engine) -> K.Theorem:
+    """A theory's lemma, proved by its tactic or by the waterfall."""
+
+    if lemma.proof is not None:
+        from .session import ProofSession, TacticError
+
+        session = ProofSession(lemma.clause, engine)
+        try:
+            session.run(lemma.proof)
+        except TacticError as exc:
+            raise ValueError(f"Theory {theory_name}: proof of lemma {lemma.name} failed: {exc}") from exc
+        if not session.qed() or session.theorem is None:
+            raise ValueError(
+                f"Theory {theory_name}: proof of lemma {lemma.name} leaves goals open:\n"
+                + session.show()
+            )
+        return session.theorem
+    result = prove(
+        lemma.clause,
+        engine,
+        depth=lemma.depth,
+        var=lemma.var,
+        induction_depth=lemma.induction_depth,
+    )
+    if not result or result.theorem is None:
+        raise ValueError(
+            f"Theory {theory_name}: could not prove lemma {lemma.name} ({result.reason})."
+        )
+    return result.theorem
 
 
 def install_theory(

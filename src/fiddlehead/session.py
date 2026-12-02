@@ -315,6 +315,30 @@ class ProofSession:
             ),
         )
 
+    def _case_target(self, target: "VarRef | Term") -> Term:
+        """``cases``' target: a variable (or its name), a term, or a term
+        as text in the current goal's variables."""
+
+        if isinstance(target, Var) or (isinstance(target, str) and target.isidentifier()):
+            return self._var(target)
+        if isinstance(target, str):
+            from .parse import parse_term
+
+            goal = self.current_goal()
+            known = {v.name: v for v in clause_vars(goal)} if goal is not None else {}
+            try:
+                term = parse_term(target, self.engine, vars=known)
+            except ValueError as exc:
+                raise self._tactic_error("cases", exc) from exc
+            unknown = sorted(v.name for v in term_vars(term) if known.get(v.name) != v)
+            if unknown:
+                names = ", ".join(sorted(known)) or "<none>"
+                raise TacticError(
+                    "cases", f"no variable {', '.join(unknown)} in the goal (variables: {names})"
+                )
+            return term
+        return target
+
     def _var(self, ref: VarRef) -> Var:
         """A variable of the current goal, given as a ``Var`` or by name."""
 
@@ -699,11 +723,13 @@ class ProofSession:
         everywhere, induction hypotheses included. For a term ``t`` each goal
         assumes ``C(args) = t``. ``names`` names the new variables: a list
         (across constructors, in order) or a mapping from constructor name to
-        argument names, e.g. ``cases("n", names=["k"])``.
+        argument names, e.g. ``cases("n", names=["k"])``. A term can be
+        given as text in the goal's variables: ``cases("x = y")`` splits on
+        whether ``x = y`` holds.
         """
 
         original = self.goals[0]
-        term: Term = self._var(target) if isinstance(target, (str, Var)) else target
+        term = self._case_target(target)
         try:
             result = case_analysis(original, term, self.engine)
             if result is None:

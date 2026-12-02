@@ -16,13 +16,66 @@ install_library(engine, "lib.list", "lang.assn")   # dependencies come first
 
 | Library | Contents |
 | --- | --- |
-| `lib.nat` | `sub` (truncated), `leq`, `lt`; lemmas: `mul` comm/assoc/distributivity (and AC normalization of `mul`), `sub-add`, `leq-refl`, `leq-trans`, `leq-antisym`, `leq-total`, `leq-sub`, ... |
-| `lib.bool` | Boolean lemmas (`not-not`, De Morgan, ...) and case analysis on `Bool` |
-| `lib.list` | `rev`, `itrev`, `snoc`, `nth`; lemmas: `append-assoc`, `rev-append`, `rev-rev`, `length-rev`, `itrev-rev`, ... |
+| `lib.bool` | `xor`; Boolean lemmas (`not-not`, De Morgan, associativity and distributivity of `and`/`or`, `or-not-self`, `xor-assoc`, ...) and case analysis on `Bool` |
+| `lib.nat` | `sub` (truncated), `leq` (`<=`), `lt` (`<`); lemmas: `mul` comm/assoc/distributivity (and AC normalization of `mul`), `sub-add`, `sub-sub`, `leq-refl`, `leq-trans`, `leq-antisym`, `leq-total`, `leq-sub`, `leq-succ-right`, `lt-irrefl`, ... |
+| `lib.arith` | `min`, `max`, `even`, `odd`, `double`, `div2`, `pow` (`^`), `fact`; lemmas: `min-comm`, `add-min-max`, `even-double`, `div2-double`, `pow-add`, `pow-mul`, ... |
+| `lib.list` | `rev`, `itrev`, `snoc`, `nth`, `member`, `count`, `take`, `drop`, `remove`, `sum`; lemmas: `append-assoc`, `rev-append`, `rev-rev`, `itrev-rev`, `member-append`, `count-append`, `count-rev`, `take-drop`, `leq-count-length`, ... |
+| `lib.sort` | `sorted`, `insert`, `isort` (insertion sort on `List(Nat)`); `sorted-isort`, and `count-isort` (sorting is a permutation) |
+| `lib.bag` | lists as bags: `remove_one`, `subbag`; `count-remove-one-same`/`-other`, `length-remove-one`, `subbag-refl` |
+| `lib.set` | lists as sets: `set_add`, `union`, `inter`, `subset`; `member-union`, `member-inter`, `subset-refl`, `subset-trans`, `subset-member`, ... |
+| `lib.option` | `is_some`, `is_none`, `get_or` on `Option` (declared by `core.map`) |
+| `lib.prod` | pairs `Prod(A, B)` with `pair`, `fst`, `snd`, `swap`; `zip`, `unzip`; `pair-fst-snd`, `length-zip`, `zip-unzip`, ... |
+| `lib.map` | partial maps (`core.map`'s `put`/`get`, plus `has`) and total maps `TMap` (`tempty(d)`, `tput`, `tget`), with the update lemmas stated pointwise: `-same`, `-other`, `-shadow`, `-permute` |
 | `lib.state` | program states: `Map(Nat, Nat)` with `lookup` (default `0`) and `put`; `lookup-put-same`, `lookup-put-other` |
 | `lang.imp` | the IMP language and its semantics (below) |
 | `lang.assn` | assertions over IMP states, substitution, and the substitution lemma |
 | `lang.stack` | a stack machine and a compiler from IMP expressions, proved correct |
+
+Maps are data, so two maps built by different updates are different terms
+even when they agree on every key. That is why the map lemmas are about
+what `get`/`tget` return rather than equations between maps.
+
+## Writing a library theory
+
+The modules in `fiddlehead/lib` all follow one pattern: a `TheoryBuilder`
+with datatypes and structural definitions, then a table of lemmas that the
+prover proves in order when the theory is installed, each one able to use
+the lemmas before it:
+
+```python
+from fiddlehead.lib._lemmas import add_lemmas
+from fiddlehead.tactics import auto, cases, induct, try_
+
+LEMMAS = [
+    # (name, statement, use as a rewrite rule?)
+    ("count-append", "count(x, append(xs, ys)) = add(count(x, xs), count(x, ys))", True),
+    # a fourth entry names the induction variable...
+    ("take-drop", "append(take(n, xs), drop(n, xs)) = xs", True, "n"),
+    # ...or is a tactic that proves the lemma
+    ("member-inter", "member(x, inter(s, t)) = and(member(x, s), member(x, t))", True,
+     induct("s", names=["a", "r"]) >> try_(cases("a = x")) >> auto()),
+]
+add_lemmas(tb, LEMMAS, signature_engine(tb), induction_depth=2)
+```
+
+When the prover can't find a proof by itself, these usually help, in this
+order:
+
+- **Name the induction variable.** The prover may pick a number when the
+  list is what matters.
+- **Prove a more general helper first.** `sorted-insert` follows from
+  `sorted-cons-insert` (inserting under a smaller head keeps a list
+  sorted), which is proved by induction with the head generalized
+  (`arbitrary=["h"]`).
+- **Split on equality of elements.** Lemmas about `member`/`count` often
+  need `cases("a = x")` in the inductive step, which the prover doesn't
+  try on its own.
+- **State it as a rewrite rule without hypotheses**, such as
+  `length(remove_one(x, b)) = if(member(x, b), length(b) - 1, length(b))`,
+  rather than `member(x, b) = true |- ...`.
+- **Put lemmas that need `mul` normalization in a theory of their own.**
+  A theory's lemmas are proved before its own AC normalization is switched
+  on, which is why `pow` and `fact` live in `lib.arith`, not `lib.nat`.
 
 ## IMP
 

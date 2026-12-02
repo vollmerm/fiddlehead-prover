@@ -370,6 +370,7 @@ Beyond `simp`, `induct`, `split`, rewriting and `exact`, sessions offer:
 session.induct("xs", names=["h", "t"])    # cases nil and cons(h, t)
 session.induct("xs", arbitrary=["acc"])   # generalize acc in the IH
 session.cases("k", names=["m"])           # one goal per constructor (also Booleans)
+session.cases("x = y")                    # two goals: x = y holds, or it doesn't
 session.auto()                            # the automatic prover on this goal
 session.have("snoc", "rev(append(u, cons(h, nil))) = cons(h, rev(u))")
 session.apply("my-lemma")                 # goal := the lemma's hypotheses

@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from .session import CaseNames, ProofSession, TacticError, VarRef
+from .session import CaseNames, ProofSession, TacticError, VarRef, format_call
 from .syntax import Term
 
 
@@ -35,6 +35,9 @@ class Tactic:
 
     text: str
     apply: Callable[[ProofSession], None]
+    # A basic tactic is one session method call: run on its own, it is
+    # recorded in the session's script as that call.
+    basic: bool = False
 
     def __call__(self, session: ProofSession) -> None:
         self.apply(session)
@@ -49,12 +52,13 @@ class Tactic:
         return f"Tactic({self.text})"
 
 
-def _call(method: str, *args: Any, **kwargs: Any) -> Tactic:
-    shown = [repr(a) if isinstance(a, str) else str(a) for a in args]
-    shown += [f"{k}={v!r}" for k, v in kwargs.items() if v is not None]
+def _call(method: str, *args: Any, name: Optional[str] = None, **kwargs: Any) -> Tactic:
+    """The tactic ``name(args)`` that calls session method ``method``."""
+
     return Tactic(
-        f"{method}({', '.join(shown)})",
+        format_call(name or method, args, kwargs),
         lambda session: getattr(session, method)(*args, **kwargs),
+        basic=True,
     )
 
 
@@ -106,7 +110,7 @@ def cases(target: "VarRef | Term", names: Optional[CaseNames] = None) -> Tactic:
 def rewrite(name: str) -> Tactic:
     """Rewrite once with a named rule or hypothesis (first match)."""
 
-    return _call("rewrite_first", name)
+    return _call("rewrite_first", name, name="rewrite")
 
 
 def apply(name: str) -> Tactic:

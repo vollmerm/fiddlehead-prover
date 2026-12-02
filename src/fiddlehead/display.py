@@ -48,6 +48,8 @@ _STYLE = """<style>
 .fh-box details summary { cursor: pointer; font-family: var(--jp-ui-font-family, system-ui, sans-serif); }
 .fh-box ul.fh-tree { list-style: none; margin: 0; padding-left: 1.2em; }
 .fh-box > ul.fh-tree { padding-left: 0; }
+.fh-box .fh-current { font-weight: 600; }
+.fh-box .fh-step { color: #3d7fd1; }
 </style>"""
 
 # Proof trees in a result can be large; only this many nodes are shown.
@@ -176,6 +178,62 @@ def session_html(session: "ProofSession") -> str:
             ]
             parts.append(_div(_div("Remaining goals", "fh-muted") + "".join(rest), "fh-section"))
         return _box(*parts)
+
+    return _safe(build, session)
+
+
+def _tree_status(session: "ProofSession", node: Any) -> str:
+    """``done``, ``current`` (the goal tactics act on), ``open`` (another
+    open goal) or ``partial`` (split into goals some of which are open)."""
+
+    if session._node_done(node):
+        return "done"
+    if node.is_open:
+        return "current" if session._open and session._open[0] is node else "open"
+    return "partial"
+
+
+_TREE_MARKS = {"done": "✓", "current": "▶", "open": "○", "partial": "…"}
+_TREE_MARKS_ASCII = {"done": "+", "current": ">", "open": "o", "partial": "."}
+
+
+def tree_text(session: "ProofSession") -> str:
+    """The session's proof tree as indented text: each goal, then the
+    tactic applied to it (``by simp()``). Marks: ``+`` proved, ``>`` the
+    current goal, ``o`` another open goal, ``.`` partly proved."""
+
+    from .notation import Formatter
+
+    fmt = Formatter(session.engine)
+    lines = []
+    for depth, node in session._tree():
+        mark = _TREE_MARKS_ASCII[_tree_status(session, node)]
+        step = f"   by {node.step}" if node.step else ""
+        lines.append(f"{'  ' * depth}{mark} {fmt.formula(node.clause.goal)}{step}")
+    return "\n".join(lines)
+
+
+def tree_html(session: "ProofSession") -> str:
+    """The session's proof tree: each goal with the tactic applied to it,
+    proved goals marked ✓ and the current goal marked ▶."""
+
+    def build() -> str:
+        fmt = _formatter(session.engine)
+
+        def node_html(node: Any) -> str:
+            status = _tree_status(session, node)
+            mark = _TREE_MARKS[status]
+            cls = {"done": "fh-ok", "current": "fh-current"}.get(status, "fh-muted")
+            goal = escape(fmt.formula(node.clause.goal))
+            line = _span(mark, cls) + " " + (_span(goal, "fh-current") if status == "current" else goal)
+            if node.step:
+                line += _span("   by ", "fh-muted") + _span(escape(node.step), "fh-step")
+            inner = "".join(node_html(child) for child in node.children)
+            inner = f"<ul class='fh-tree'>{inner}</ul>" if inner else ""
+            return f"<li>{line}{inner}</li>"
+
+        tree = f"<ul class='fh-tree'>{node_html(session._root)}</ul>"
+        return _box(_div("Proof tree", "fh-title"), tree)
 
     return _safe(build, session)
 
@@ -356,6 +414,8 @@ __all__ = [
     "result_html",
     "session_html",
     "theorem_html",
+    "tree_html",
+    "tree_text",
     "triple_html",
     "view",
 ]

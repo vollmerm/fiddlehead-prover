@@ -55,7 +55,7 @@ from .proof import (
     split_combine,
     statement_theorem,
 )
-from .notation import Formatter
+from .notation import Formatter, pretty, pretty_clause
 from .rule_classes import RuleClass
 from .select_induction import choose_induction_var
 from .syntax import App, Fun, Term, Var, false, match, true
@@ -79,20 +79,65 @@ class TacticError(ValueError):
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
+def script_arg(value: Any, engine: Optional[Engine] = None) -> str:
+    """Python source for a tactic argument, as it appears in a script:
+    variables by name, terms and clauses as ``parse_term``/``parse`` calls
+    on their text in ``engine``'s notation."""
+
+    if isinstance(value, str):
+        return repr(value)
+    if isinstance(value, Var):
+        return repr(value.name)
+    if isinstance(value, Clause):
+        text = pretty_clause(value, engine) if engine is not None else str(value)
+        return f"parse({text!r}, engine)"
+    if isinstance(value, Term):
+        text = pretty(value, engine) if engine is not None else str(value)
+        return f"parse_term({text!r}, engine)"
+    if isinstance(value, list):
+        return "[" + ", ".join(script_arg(v, engine) for v in value) + "]"
+    if isinstance(value, tuple):
+        inner = ", ".join(script_arg(v, engine) for v in value)
+        return f"({inner},)" if len(value) == 1 else f"({inner})"
+    if isinstance(value, dict):
+        items = (f"{script_arg(k, engine)}: {script_arg(v, engine)}" for k, v in value.items())
+        return "{" + ", ".join(items) + "}"
+    return repr(value)
+
+
+def format_call(
+    method: str,
+    args: Sequence[Any] = (),
+    kwargs: Optional[Dict[str, Any]] = None,
+    engine: Optional[Engine] = None,
+) -> str:
+    """``method(arg, ..., key=value)`` as script text (``None`` keyword
+    arguments are left out)."""
+
+    shown = [script_arg(a, engine) for a in args]
+    shown += [f"{k}={script_arg(v, engine)}" for k, v in (kwargs or {}).items() if v is not None]
+    return f"{method}({', '.join(shown)})"
+
+
 def _tactic(name: str) -> Callable[[_F], _F]:
     """Mark a session method as a tactic: it needs an open goal, and errors
-    it raises name the tactic."""
+    it raises name the tactic. Called directly (not from :meth:`run`), it
+    is one step: undone by :meth:`undo`, recorded in :meth:`script`, and on
+    failure the session is left as it was."""
 
     def wrap(method: _F) -> _F:
         @functools.wraps(method)
         def run(self: "ProofSession", *args: Any, **kwargs: Any) -> Any:
             if not self._open:
                 raise TacticError(name, "No goals left.")
+            call = format_call(method.__name__, args, kwargs, self.engine)
             outer, self._active = self._active, name
+            outer_call, self._call = self._call, call
             try:
-                return method(self, *args, **kwargs)
+                return self._transaction(lambda: method(self, *args, **kwargs), call)
             finally:
                 self._active = outer
+                self._call = outer_call
 
         return run  # type: ignore[return-value]
 
@@ -111,6 +156,8 @@ class _Node:
     children: list["_Node"] = field(default_factory=list)
     combine: Optional[Combine] = None
     theorem: Optional[K.Theorem] = None
+    # The tactic that replaced or closed this goal, as script text.
+    step: Optional[str] = None
 
     @property
     def is_open(self) -> bool:
@@ -126,6 +173,15 @@ class _Checkpoint:
     children: list[_Node]
     combine: Optional[Combine]
     theorem: Optional[K.Theorem]
+    step: Optional[str]
+
+
+@dataclass
+class _Step:
+    """One undoable step: the checkpoints to restore, and its script text."""
+
+    group: list[_Checkpoint]
+    text: str
 
 
 def _clause_vars(clause: Clause) -> set[Var]:
@@ -149,11 +205,12 @@ class ProofSession:
         self._root = _Node(clause)
         self._open: list[_Node] = [self._root]
         self.theorem: Optional[K.Theorem] = None
-        # Undo history: one group of checkpoints per tactic (a compound
-        # tactic run by ``run`` is a single group).
-        self._history: list[list[_Checkpoint]] = []
+        # Undo history: one step per tactic called directly (a compound
+        # tactic run by ``run`` is a single step).
+        self._history: list[_Step] = []
         self._group: Optional[list[_Checkpoint]] = None
         self._active: Optional[str] = None
+        self._call: Optional[str] = None
         self.theory = get_theorem_environment(engine)
         self.trace = ProofTrace()
         self._trace_root = _new_node("session", clause, note="interactive")
@@ -335,11 +392,12 @@ class ProofSession:
             list(node.children) if node else [],
             node.combine if node else None,
             node.theorem if node else None,
+            node.step if node else None,
         )
         if self._group is not None:
             self._group.append(point)
         else:
-            self._history.append([point])
+            self._history.append(_Step([point], self._call or "?"))
 
     def _restore(self, group: list["_Checkpoint"]) -> None:
         for point in reversed(group):
@@ -347,6 +405,7 @@ class ProofSession:
                 point.node.children = point.children
                 point.node.combine = point.combine
                 point.node.theorem = point.theorem
+                point.node.step = point.step
             self._open = point.open
         self.theorem = None
         self._sync_ih_rules()
@@ -357,8 +416,8 @@ class ProofSession:
 
         if not self._history:
             raise TacticError("undo", "Nothing to undo.")
-        group = self._history.pop()
-        self._restore(group)
+        step = self._history.pop()
+        self._restore(step.group)
         self._record("session-undo", self.current_goal() or Clause((), true, ()))
 
     def run(self, *tactics: Callable[["ProofSession"], None]) -> None:
@@ -366,22 +425,85 @@ class ProofSession:
         step: if any fails, the session is left as it was, and :meth:`undo`
         reverts them together."""
 
+        def apply_all() -> None:
+            for tactic in tactics:
+                tactic(self)
+
+        if len(tactics) == 1 and getattr(tactics[0], "basic", False) and self._group is None:
+            # One session method: it is its own step, recorded as that call.
+            tactics[0](self)
+            return
+        self._transaction(apply_all, f"run({', '.join(str(t) for t in tactics)})")
+
+    def _transaction(self, action: Callable[[], Any], text: str) -> Any:
+        """Run ``action`` as one step (``text`` is its script line): undone
+        together, and rolled back if it raises. Inside another step it
+        becomes part of that one."""
+
         outer = self._group
         group: list[_Checkpoint] = []
         self._group = group
         self._checkpoint()  # restores the goal order a combinator may change
         try:
-            for tactic in tactics:
-                tactic(self)
+            result = action()
         except BaseException:
             self._group = outer
             self._restore(group)
             raise
         self._group = outer
-        if outer is None:
-            self._history.append(group)
-        else:
+        if outer is not None:
             outer.extend(group)
+        elif len(group) > 1:  # something changed besides the goal order
+            self._history.append(_Step(group, text))
+        return result
+
+    def script(self, name: str = "session") -> str:
+        """The steps taken so far (and not undone), one per line, as Python
+        that replays them on a fresh session called ``name``, e.g.
+        ``session.induct('xs', names=['h', 't'])``. Compound steps use
+        :mod:`fiddlehead.tactics` (``from fiddlehead.tactics import *``);
+        term arguments use ``parse_term(..., engine)``."""
+
+        return "\n".join(f"{name}.{step.text}" for step in self._history)
+
+    def tree(self) -> Any:
+        """The proof so far: each goal, the tactic applied to it, and
+        whether it is proved (shown as HTML in a notebook)."""
+
+        from .display import View, tree_html, tree_text
+
+        return View(tree_html(self), tree_text(self))
+
+    def widget(self) -> Any:
+        """An interactive panel for this session (needs ``ipywidgets``):
+        the goals, buttons for common tactics, undo, a box for typing
+        tactics, the proof tree and the script so far."""
+
+        from .widget import ProofWidget
+
+        return ProofWidget(self)
+
+    def _tree(self) -> list[Tuple[int, "_Node"]]:
+        """The goals of the proof tree, depth first, with their depth."""
+
+        rows: list[Tuple[int, _Node]] = []
+
+        def walk(node: _Node, depth: int) -> None:
+            rows.append((depth, node))
+            for child in node.children:
+                walk(child, depth + 1)
+
+        walk(self._root, 0)
+        return rows
+
+    def _node_done(self, node: "_Node") -> bool:
+        """Whether no goal below ``node`` (or ``node`` itself) is open."""
+
+        if node.theorem is not None:
+            return True
+        if node.combine is None:
+            return False
+        return all(self._node_done(child) for child in node.children)
 
     def _is_open(self, node: "_Node") -> bool:
         return any(n is node for n in self._open)
@@ -409,6 +531,7 @@ class ProofSession:
         node = self._open[0]
         node.children = [_Node(goal) for goal in new_goals]
         node.combine = combine
+        node.step = self._call
         self._open = node.children + self._open[1:]
         self._sync_ih_rules()
 
@@ -420,6 +543,7 @@ class ProofSession:
         self._checkpoint()
         node = self._open[0]
         node.theorem = checked
+        node.step = self._call
         self._open = self._open[1:]
         self._sync_ih_rules()
 

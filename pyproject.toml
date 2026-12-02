@@ -18,6 +18,9 @@ classifiers = [
   "Operating System :: OS Independent",
 ]
 
+[project.optional-dependencies]
+notebook = ["ipywidgets>=8"]
+
 [project.urls]
 Homepage = "https://github.com/vollmerm/fiddlehead-prover"
 Issues = "https://github.com/vollmerm/fiddlehead-prover/issues"

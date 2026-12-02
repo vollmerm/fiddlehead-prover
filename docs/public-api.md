@@ -415,9 +415,18 @@ session.run(induct("n"), all_goals(try_(simp())))
 
 `str(tactic)` is its script text, such as `induct('n') >> auto()`.
 
+### Scripts and the proof tree
+
+`session.script()` is the steps taken so far, one per line, as code that
+replays them on a fresh session: `session.induct('xs', names=['h', 't'])`,
+`session.run(induct('n') >> auto())`. Steps that failed or were undone are
+not in it. `session.tree()` shows each goal of the proof with the tactic
+applied to it, marking proved goals and the current one.
+
 In a Jupyter notebook, a session that is the value of a cell shows its
 goals formatted, and so do clauses, theorems, proof results and Hoare
-triples; see [notebooks.md](notebooks.md).
+triples. `session.widget()` is an interactive panel for the session; see
+[notebooks.md](notebooks.md).
 
 ## Worked example: natural-number proof
 

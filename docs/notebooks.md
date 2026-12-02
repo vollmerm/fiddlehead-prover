@@ -80,6 +80,57 @@ view(term, engine, sort="Assn")    # the sort decides between notations
 `view` also accepts clauses, theorems, triples, results and sessions;
 `str(view(...))` is the same thing as text.
 
+## The proof panel
+
+`session.widget()` shows an interactive panel for a session. It needs
+`ipywidgets` (`pip install ipywidgets`, or `pip install fiddlehead[notebook]`).
+
+```python
+session = ProofSession(parse("rev(rev(xs)) = xs", engine), engine)
+session.widget()
+```
+
+The panel shows the goals as above, and below them:
+
+- buttons for `simp`, `split`, `intro`, `exact` and `auto`, plus `undo`
+  and `qed`
+- a choice of the goal's variables, a box for the names of the new
+  variables (such as `h t`), and `induct` and `cases` buttons
+- a choice of the rules that match the goal, and a `rewrite` button
+- a box for any tactic from `fiddlehead.tactics`, such as
+  `induct('xs') >> auto()` or `rewrite('IH.0')`
+- tabs with the proof tree and the script
+
+A tactic that fails shows its error in red, and the session stays as it
+was. The panel works on the session itself, so a later cell can go on
+in code. After changing the session in code, `panel.refresh()` updates a
+panel that is still on screen.
+
+## Scripts and the proof tree
+
+`session.script()` is the proof so far as code: one line for each step
+that wasn't undone, whether it was typed in code or clicked in the panel.
+
+```text
+session.induct('xs', names=['h', 't'])
+session.simp()
+session.run(all_goals(try_(auto())))
+```
+
+Paste it into a cell to replay the proof on a new session. A line that uses
+a combinator needs `from fiddlehead.tactics import *`.
+
+`session.tree()` shows the proof as a tree: each goal with the tactic that
+was applied to it. Proved goals are marked ✓ and the current goal ▶. As
+text, the marks are `+`, `>`, `o` (another open goal) and `.` (a goal with
+open goals below it):
+
+```text
+. rev(rev(xs)) = xs   by induct('xs', names=['h', 't'])
+  + rev(rev(nil)) = nil   by simp()
+  > rev(rev(h :: t)) = h :: t
+```
+
 ## How objects find their notation
 
 Clauses made by `parse` remember their engine. Theorems and triples use

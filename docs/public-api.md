@@ -346,6 +346,10 @@ env.register_lemma_rewrite("my-add-zero", scope="lemmas")
 env.activate_scope("lemmas")
 ```
 
+Simplification unfolds definitions such as `lt(x, y) = leq(S(x), y)`. For a
+lemma about `lt(x, y)`, a second rule `lemma-<name>-unfolded` is therefore
+registered, which rewrites `leq(S(x), y)`.
+
 ## Interactive proof sessions
 
 `ProofSession` is the REPL-oriented wrapper around the same proof machinery. It

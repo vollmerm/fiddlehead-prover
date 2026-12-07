@@ -970,7 +970,7 @@ def test_counting_up(m, shape):
 
         @m.theorem
         def less(i: Nat, n: Nat):
-            return implies(i <= n and i != n, i + 1 <= n)
+            return implies(i <= n and i != n, i < n)
 
         assert less.prove()
 

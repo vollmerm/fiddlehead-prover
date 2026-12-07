@@ -46,6 +46,7 @@ from .rewrite import (
     nat_induction_scheme,
     register_induction_scheme,
     register_sort_signature,
+    term_vars,
     tree_induction_scheme,
 )
 from .proof import (
@@ -1504,21 +1505,82 @@ class TheoremEnvironment:
         rule_classes: Optional[Tuple[RuleClassInput, ...]] = None,
         rule_name: Optional[str] = None,
     ) -> Rule:
-        """Orient and register a lemma equality as a rewrite rule."""
+        """Orient and register a lemma equality as a rewrite rule.
+
+        Simplification unfolds definitions such as ``lt(x, y) = leq(S(x), y)``,
+        so a rule for ``lt(..)`` would rarely find anything to rewrite. If the
+        left-hand side uses such definitions, a second rule named
+        ``<name>-unfolded`` has them unfolded.
+        """
 
         rule = self.lemma_rule(lemma_name, orientation)
         _validate_rule_sorts(rule, self.engine, f"lemma rewrite {lemma_name}")
         self.lemma_rewrites[lemma_name] = rule
         name = rule_name or f"lemma-{lemma_name}"
+        classes = normalize_rule_classes(rule_classes, default=(rewrite_rule_class(),))
         self.named_rules[name] = NamedRuleInfo(
-            rule=rule,
-            source=RuleSource.LEMMA,
-            rule_classes=normalize_rule_classes(
-                rule_classes, default=(rewrite_rule_class(),)
-            ),
+            rule=rule, source=RuleSource.LEMMA, rule_classes=classes
         )
+        unfolded = self._unfolded_rule(rule)
+        unfolded_name = f"{name}-unfolded"
+        self.named_rules.pop(unfolded_name, None)  # from another orientation
+        if unfolded is not None:
+            self.named_rules[unfolded_name] = NamedRuleInfo(
+                rule=unfolded, source=RuleSource.LEMMA, rule_classes=classes
+            )
+            self._add_rule_to_scope(scope, unfolded_name)
         self._add_rule_to_scope(scope, name)
         return rule
+
+    def _unfolded_rule(self, rule: Rule) -> Optional[Rule]:
+        """``rule`` with the definitions that are always unfolded unfolded on
+        the left, or ``None`` if that changes nothing or gives no rule."""
+
+        if not isinstance(rule.proof, TheoremProof):
+            return None
+        unfold = self._unfold_abbreviations(rule.lhs)
+        lhs = unfold.rhs
+        if (
+            lhs == rule.lhs
+            or not isinstance(lhs, Fun)
+            or lhs.symbol in self.logic.constructors
+            or not term_vars(rule.lhs) <= term_vars(lhs)
+            or not _decreases(self.engine.config, lhs, rule.rhs)
+        ):
+            return None
+        theorem = rule.proof.theorem
+        if rule.proof.flip:
+            theorem = K.sym(theorem)
+        theorem = K.trans(K.sym(unfold), theorem)
+        return replace(rule, lhs=lhs, name=f"{rule.name}-unfolded", proof=TheoremProof(theorem))
+
+    def _unfold_abbreviations(self, term: Term) -> K.Theorem:
+        """``term = term'``, without functions that have one equation
+        ``f(x, y) = ..``, not recursive, which is active as a rule."""
+
+        if not isinstance(term, Fun) or not term.args:
+            return K.refl(self.logic, term)
+        theorem = K.cong(
+            self.logic, term.symbol, [self._unfold_abbreviations(a) for a in term.args]
+        )
+        definition = self.logic.definitions.get(term.symbol)
+        if definition is None or len(definition.equations) != 1:
+            return theorem
+        (equation,) = definition.equations
+        assert isinstance(equation.lhs, Fun) and isinstance(theorem.rhs, Fun)
+        if (
+            definition.recursive_position is not None
+            or not all(isinstance(a, Var) for a in equation.lhs.args)
+            or not any(
+                (r.lhs, r.rhs) == (equation.lhs, equation.rhs)
+                for r in self.engine.index.get(theorem.rhs)
+            )
+        ):
+            return theorem
+        (defining,) = self.logic.definition_theorems(term.symbol)
+        subst = {v: a for v, a in zip(equation.lhs.args, theorem.rhs.args) if isinstance(v, Var)}
+        step = K.inst(defining, subst)
+        return K.trans(K.trans(theorem, step), self._unfold_abbreviations(step.rhs))
 
     # -- rules and definitions --------------------------------------------------
 

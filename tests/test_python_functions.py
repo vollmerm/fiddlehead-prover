@@ -969,10 +969,21 @@ def test_counting_up(m, shape):
             return i == n or (i < n and found(i + 1, n))
 
         @m.theorem
+        def less(i: Nat, n: Nat):
+            return implies(i <= n and i != n, i + 1 <= n)
+
+        assert less.prove()
+
+        @m.theorem
         def found_if(i: Nat, n: Nat):
+            return implies(i <= n, found(i, n))
+
+        @m.theorem
+        def found_only_if(i: Nat, n: Nat):
             return implies(found(i, n), i <= n)
 
         assert found_if.prove()
+        assert found_only_if.prove()
         return
 
     @m.theorem

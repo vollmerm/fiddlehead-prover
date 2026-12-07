@@ -1070,12 +1070,22 @@ def _simplify_disequalities_pf(
     base_engine: Engine,
     derivations: Dict[Hyp, Pf],
 ) -> Tuple[Tuple[Term, Term], ...]:
+    """Normalize both sides. ``C(..a..) != C(..b..)`` becomes ``a != b`` if
+    the other arguments are the same; ``C(..) != D(..)`` says nothing."""
+
     bridge = base_engine.bridge
     seen: set[tuple[Term, Term]] = set()
     out: list[tuple[Term, Term]] = []
     for left, right in disequalities:
         left_nf, left_pf = base_engine.normalize_pf(left)
         right_nf, right_pf = base_engine.normalize_pf(right)
+        to_nf = bridge.cong("eq", [left_pf, right_pf])
+        while (injected := bridge.injective_eq(left_nf, right_nf)) is not None:
+            assert isinstance(injected.rhs, Fun)
+            left_nf, right_nf = injected.rhs.args
+            to_nf = pf_trans(to_nf, injected)
+        if bridge.distinct(left_nf, right_nf) is not None:
+            continue
         a, b, swapped = _oriented(left_nf, right_nf)
         if (a, b) in seen:
             continue
@@ -1083,7 +1093,6 @@ def _simplify_disequalities_pf(
         out.append((a, b))
         hyp = Hyp.plain(Eqn(App("eq", a, b), false))
         if hyp != Hyp.plain(Eqn(App("eq", left, right), false)) and hyp not in derivations:
-            to_nf = bridge.cong("eq", [left_pf, right_pf])
             proof = pf_trans(pf_sym(to_nf), bridge.assume(App("eq", left, right), false))
             if swapped:
                 proof = pf_trans(bridge.eq_comm(a, b), proof)

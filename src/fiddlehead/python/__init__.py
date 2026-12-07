@@ -28,7 +28,7 @@ proofs may use. See ``docs/python-functions.md``.
 
 from __future__ import annotations
 
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Optional, TypeVar, overload
 
 from .module import Equations, Module, PyTheorem, Refuted, _visible
 from .translate import TranslationError, implies, monus
@@ -51,9 +51,19 @@ def reset() -> None:
     _default = Module()
 
 
-def define(function: _C) -> _C:
+@overload
+def define(function: _C) -> _C: ...
+
+
+@overload
+def define(*, decreases: str) -> Callable[[_C], _C]: ...
+
+
+def define(function: Optional[_C] = None, *, decreases: Optional[str] = None) -> Any:
     """:meth:`Module.define` in the default module."""
 
+    if function is None:
+        return lambda f: _default._add(f, _visible(2), decreases)
     return _default._add(function, _visible(2))
 
 

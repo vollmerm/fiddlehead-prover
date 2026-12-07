@@ -523,8 +523,14 @@ register_recursive_definition(
 The equations are validated for sort correctness and required to be decreasing
 as rewrite rules under the engine's current ordering. The kernel must also
 accept them as a definition: left-hand sides match on datatype constructors,
-and recursion is structural on one argument. For equations that are not
-(for example an interpreter for a non-terminating loop), pass
+and recursion is structural on one argument.
+
+`fiddlehead.recursion.define_by_measure(...)` accepts other recursion if a
+number computed from the arguments gets smaller in every recursive call. It
+proves that, defines the function structurally with an extra argument that
+bounds the depth, and derives the equations as theorems without axioms.
+
+For equations that have no such measure (for example an interpreter for a non-terminating loop), pass
 `axiomatic=True`. The equations are then asserted, and every theorem using
 them lists them in `theorem.axioms`.
 

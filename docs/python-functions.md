@@ -54,7 +54,8 @@ def wrong(xs: list[A]):
 # Refuted: wrong is false for xs = [0, 1]
 ```
 
-`examples/prove_python_sort.py` proves that an insertion sort sorts.
+`examples/prove_python_sort.py` proves that an insertion sort sorts, and
+`examples/prove_python_merge_sort.py` does the same for merge sort.
 
 ## Types
 
@@ -125,11 +126,40 @@ def head(xs: list[Nat]) -> Nat:
 #   (when xs = [])
 ```
 
-It must also be clear that recursion ends: there has to be one argument that
+Functions cannot call each other in a circle, and the argument of a recursive
+call cannot contain another recursive call.
+
+## Why recursion ends
+
+It must be clear that recursion ends. The simplest case is an argument that
 gets smaller in every recursive call, because the call is given a part of it,
-such as `xs[1:]`, `n - 1` or `t.left`. This rules out functions that take
-turns between two arguments, such as the usual `merge`, and functions that
-call each other.
+such as `xs[1:]`, `n - 1` or `t.left`. Otherwise `@define` looks for an
+argument, or a sum of arguments, whose size gets smaller, and proves that it
+does. The size of a list is its length. This accepts `merge`, where each call
+shortens one of the two lists:
+
+```python
+@define
+def merge(xs: list[Nat], ys: list[Nat]) -> list[Nat]:
+    match xs, ys:
+        case [], _:
+            return ys
+        case _, []:
+            return xs
+        case [x, *xt], [y, *yt]:
+            return [x] + merge(xt, ys) if x <= y else [y] + merge(xs, yt)
+```
+
+If something else gets smaller, say what:
+
+```python
+@define(decreases="monus(n, i)")
+def upto(i: Nat, n: Nat) -> list[Nat]:
+    return [i] + upto(i + 1, n) if i < n else []
+```
+
+The proof can use theorems proved earlier. If it fails, the error shows what
+is missing, and proving that as a theorem first may help.
 
 ## Theorems
 
@@ -144,7 +174,10 @@ def sorted_insert(x: Nat, ys: list[Nat]):
 To prove a theorem:
 
 - `t.prove()` searches for a proof. `t.prove(induct="xs")` chooses the
-  argument to do induction on, and `t.prove(by=tactic)` uses a tactic from
+  argument to do induction on. `t.prove(induct="merge(xs, ys)")`, or
+  `induct=merge` for short, does induction along the calls of a function:
+  there is one case for each of its equations, and the theorem may be assumed
+  for the arguments of the recursive calls. `t.prove(by=tactic)` uses a tactic from
   `fiddlehead.tactics`. Other options are those of `prove`. A failed search
   raises `ProofFailed`, which shows where it got stuck.
 - `t.session()` starts an interactive proof (see

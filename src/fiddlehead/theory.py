@@ -85,6 +85,7 @@ from .syntax import (
 from .validation import _validate_clause_sorts, _validate_rule_sorts
 
 if TYPE_CHECKING:
+    from .recursion import RecursionScheme
     from .relation import Relation
 
 
@@ -1321,6 +1322,7 @@ class TheoremEnvironment:
         self.scoped_rule_sets: Dict[str, list[str]] = {}
         self.active_scopes: set[str] = set()
         self.relations: Dict[str, "Relation"] = {}
+        self.recursion_schemes: Dict[str, "RecursionScheme"] = {}
 
     @property
     def logic(self) -> K.LogicEnv:

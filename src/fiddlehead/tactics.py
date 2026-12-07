@@ -101,6 +101,12 @@ def induct(var: VarRef, names: Optional[CaseNames] = None, **options: Any) -> Ta
     return _call("induct", var, names=names, **options)
 
 
+def induct_call(call: "str | Term") -> Tactic:
+    """Induction along the recursive calls of e.g. ``"merge(xs, ys)"``."""
+
+    return _call("induct_call", call)
+
+
 def cases(target: "VarRef | Term", names: Optional[CaseNames] = None) -> Tactic:
     """Case analysis on a variable or term."""
 
@@ -217,6 +223,7 @@ __all__ = [
     "first",
     "have",
     "induct",
+    "induct_call",
     "intro",
     "repeat",
     "rewrite",

@@ -914,6 +914,31 @@ class ProofSession:
         )
         self._replace_current(branches, combine)
 
+    @_tactic("induct_call")
+    def induct_call(self, call: "str | Term") -> None:
+        """Induction along the recursive calls of a function.
+
+        ``call`` is a call in the goal's variables, e.g. ``"merge(xs, ys)"``.
+        There is one goal for each case of the function, with an induction
+        hypothesis for each recursive call it makes there (see
+        :mod:`fiddlehead.recursion`).
+        """
+
+        from .recursion import call_induction, scheme_for
+
+        original = self.goals[0]
+        term = self._case_target(call)
+        try:
+            if not isinstance(term, Fun):
+                raise ValueError(f"{term} is not a call.")
+            scheme = scheme_for(self.engine, term.symbol)
+            branches, combine = call_induction(original, term.args, scheme, self.engine)
+        except ValueError as exc:
+            raise self._tactic_error("induct_call", exc) from exc
+        kids = [_new_node("induction-branch", b, note=f"index={i}") for i, b in enumerate(branches)]
+        self._record("session-induct-call", original, note=str(term), children=kids)
+        self._replace_current(branches, combine)
+
     @_tactic("induct_many")
     def induct_many(
         self,

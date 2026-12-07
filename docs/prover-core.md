@@ -444,6 +444,11 @@ Interactive induction supports three styles:
 `induct_many(...)` performs nested structural induction over multiple
 variables and expands all resulting branch obligations.
 
+`induct_call("merge(xs, ys)")` does induction along the recursive calls of a
+function. There is one goal for each of its equations, with an induction
+hypothesis for each recursive call. The arguments the function recurses on must be
+distinct variables.
+
 Induction hypotheses stay under your control: inspect assumptions with
 `assumptions()` and keep the ones you want with `keep_assumptions(indices)`.
 

@@ -430,25 +430,31 @@ def test_dataclasses_that_cannot_be_datatypes(m):
     rejected(m, g, "Rose cannot be declared")
 
 
-def test_recursion_must_be_structural(m):
+def test_recursion_must_end(m):
     def forever(n: Nat) -> Nat:
         return forever(n)
 
-    def merge(xs: list[Nat], ys: list[Nat]) -> list[Nat]:
-        match xs, ys:
-            case [], _:
-                return ys
-            case _, []:
-                return xs
-            case [x, *xt], [y, *yt]:
-                return [x] + merge(xt, ys) if x <= y else [y] + merge(xs, yt)
+    def up(n: Nat) -> Nat:
+        return up(n + 1) if n > 0 else 0
+
+    def nested(n: Nat) -> Nat:
+        return 0 if n == 0 else nested(nested(n - 1))
 
     def even(n: Nat) -> bool:
         return True if n == 0 else odd(n - 1)  # noqa: F821
 
-    rejected(m, forever, "recursion ends")
-    rejected(m, merge, "recursion ends")
+    rejected(m, forever, "recursion ends", "decreases=")
+    rejected(m, up, "recursion ends")
+    rejected(m, nested, "recursion ends", "argument of another")
     rejected(m, even, "odd is not defined yet")
+
+    def wrong(i: Nat, n: Nat) -> Nat:
+        return wrong(i + 1, n) if i < n else 0
+
+    with pytest.raises(TranslationError, match="n does not get smaller in the call"):
+        m.define(decreases="n")(wrong)
+    with pytest.raises(TranslationError, match="not a Python expression"):
+        m.define(decreases="n -")(wrong)
 
 
 def test_a_rejected_definition_leaves_the_module_as_it_was(m):
@@ -814,3 +820,230 @@ def size_positive(t: Bush):
     run("size", cells["size"].replace("+ size(b)", "+ size(b) + 1"))
     assert space["size_positive"].test() > 10
     assert lines(space["m"], space["size"])[1] == "size(Fork(a, b)) = S(size(a) + size(b))"
+
+
+# -- recursion that is not structural ------------------------------------------------------
+
+
+def define_merge(m):
+    @m.define
+    def merge(xs: list[Nat], ys: list[Nat]) -> list[Nat]:
+        match xs, ys:
+            case [], _:
+                return ys
+            case _, []:
+                return xs
+            case [x, *xt], [y, *yt]:
+                return [x] + merge(xt, ys) if x <= y else [y] + merge(xs, yt)
+
+    return merge
+
+
+def test_merge_sort(m):
+    merge = define_merge(m)
+
+    @m.define
+    def split(xs: list[A]) -> tuple[list[A], list[A]]:
+        match xs:
+            case [x, y, *rest]:
+                a, b = split(rest)
+                return [x, *a], [y, *b]
+            case _:
+                return xs, []
+
+    @m.define
+    def sort(xs: list[Nat]) -> list[Nat]:
+        if len(xs) < 2:
+            return xs
+        a, b = split(xs)
+        return merge(sort(a), sort(b))
+
+    @m.define
+    def is_sorted(xs: list[Nat]) -> bool:
+        match xs:
+            case [x, y, *rest]:
+                return x <= y and is_sorted([y, *rest])
+            case _:
+                return True
+
+    assert lines(m, merge)[2] == (
+        "merge(x :: xt, y :: yt) = if(x <= y, x :: merge(xt, y :: yt), y :: merge(x :: xt, yt))"
+    )
+    assert m._compare_with_python("sort", limit=100, seconds=60) == 100
+
+    @m.theorem
+    def count_merge(n: Nat, xs: list[Nat], ys: list[Nat]):
+        return merge(xs, ys).count(n) == xs.count(n) + ys.count(n)
+
+    @m.theorem
+    def count_split(n: Nat, xs: list[Nat]):
+        return split(xs)[0].count(n) + split(xs)[1].count(n) == xs.count(n)
+
+    @m.theorem
+    def count_sort(n: Nat, xs: list[Nat]):
+        return sort(xs).count(n) == xs.count(n)
+
+    @m.theorem
+    def sorted_merge(xs: list[Nat], ys: list[Nat]):
+        return implies(is_sorted(xs) and is_sorted(ys), is_sorted(merge(xs, ys)))
+
+    @m.theorem
+    def sorted_sort(xs: list[Nat]):
+        return is_sorted(sort(xs))
+
+    for theorem in (count_merge, count_split, count_sort, sorted_merge, sorted_sort):
+        assert theorem.prove().theorem.axioms == frozenset()
+
+
+def test_choosing_the_call_to_follow(m):
+    merge = define_merge(m)
+
+    @m.theorem
+    def length(xs: list[Nat], ys: list[Nat]):
+        return len(merge(xs, ys)) == len(xs) + len(ys)
+
+    assert length.prove(induct="merge(xs, ys)")
+    assert length.prove(induct=merge)
+    with pytest.raises(ValueError, match="has no argument zs"):
+        length.prove(induct="zs")
+    with pytest.raises(ValueError, match="variable of its own"):
+        length.prove(induct="merge(xs, xs)")
+    session = length.session()
+    session.induct_call("merge(xs, ys)")
+    assert len(session.goals) == 3
+    while session.goals:
+        session.auto()
+    assert length.qed()
+
+
+def test_gcd_and_datatypes(m):
+    @m.define
+    def gcd(a: Nat, b: Nat) -> Nat:
+        if a == 0:
+            return b
+        if b == 0:
+            return a
+        return gcd(a, b - a) if a <= b else gcd(a - b, b)
+
+    assert gcd(12, 18) == 6
+
+    @m.define
+    def zigzag(a: Tree, b: Tree) -> Tree:
+        match a:
+            case Leaf():
+                return b
+            case Node(left, v, right):
+                return Node(zigzag(b, left), v, right)
+
+    @m.define
+    def size(t: Tree) -> Nat:
+        return 0 if isinstance(t, Leaf) else size(t.left) + 1 + size(t.right)
+
+    @m.theorem
+    def size_zigzag(a: Tree, b: Tree):
+        return size(zigzag(a, b)) == size(a) + size(b)
+
+    assert size_zigzag.prove()
+
+
+@pytest.mark.parametrize("shape", ["outer", "inner", "and"])
+def test_counting_up(m, shape):
+    """Equations that apply to their own recursive calls."""
+
+    if shape == "outer":
+
+        @m.define(decreases="monus(n, i)")
+        def upto(i: Nat, n: Nat) -> list[Nat]:
+            return [i] + upto(i + 1, n) if i < n else []
+
+    elif shape == "inner":
+
+        @m.define(decreases="monus(n, i)")
+        def upto(i: Nat, n: Nat) -> list[Nat]:
+            return [i] + (upto(i + 1, n) if i < n else [])
+
+    else:
+
+        @m.define(decreases="monus(n, i)")
+        def found(i: Nat, n: Nat) -> bool:
+            return i == n or (i < n and found(i + 1, n))
+
+        @m.theorem
+        def found_if(i: Nat, n: Nat):
+            return implies(found(i, n), i <= n)
+
+        assert found_if.prove()
+        return
+
+    @m.theorem
+    def step(i: Nat, n: Nat):
+        return implies(i < n, monus(n, i + 1) + 1 == monus(n, i))
+
+    assert step.prove()
+    if shape == "outer":
+
+        @m.theorem
+        def length(i: Nat, n: Nat):
+            return len(upto(i, n)) == monus(n, i)
+
+    else:
+
+        @m.theorem
+        def length(i: Nat, n: Nat):
+            return len(upto(i, n)) == monus(n, i) + 1
+
+    assert length.prove()
+
+
+def test_a_definition_that_needs_a_theorem_survives_rebuilding(m):
+    @m.define
+    def other(n: Nat) -> Nat:
+        return n
+
+    @m.define
+    def shrink(xs: list[Nat]) -> list[Nat]:
+        match xs:
+            case [x, *rest]:
+                return shrink(rest) if x == 0 else [x] + shrink(rest)
+            case []:
+                return []
+
+    @m.theorem
+    def shrink_len(xs: list[Nat]):
+        return len(shrink(xs)) <= len(xs)
+
+    shrink_len.prove()
+
+    @m.define
+    def peel(xs: list[Nat]) -> Nat:
+        return 0 if not xs else peel(shrink(xs[1:])) + 1
+
+    @m.theorem
+    def peel_positive(xs: list[Nat]):
+        return implies(len(xs) > 0, peel(xs) > 0)
+
+    peel_positive.prove()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        @m.define
+        def other(n: Nat) -> Nat:  # noqa: F811
+            return n + 1
+
+        @m.define
+        def other(n: Nat) -> Nat:  # noqa: F811
+            return n + 2
+
+    assert shrink_len.proved and peel_positive.proved
+    assert [name for _, name in m._history] == ["shrink", "shrink_len", "peel", "peel_positive", "other"]
+
+    # An edit that is rejected changes nothing, proofs included.
+    engine = m.engine
+
+    def shrink(xs: list[Nat]) -> list[Nat]:  # noqa: F811
+        return shrink(xs)
+
+    rejected(m, shrink, "recursion ends")
+    assert m.engine is engine and shrink_len.proved and peel_positive.proved
+    assert len(lines(m, peel)) == 2

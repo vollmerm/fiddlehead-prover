@@ -27,7 +27,7 @@ import ast
 import builtins
 import types
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, NoReturn, Optional, Protocol
 from typing import Sequence, Tuple, Union
 
@@ -1358,6 +1358,29 @@ def translate_function(
     return compiler.definitions, compiler.uses
 
 
+def translate_expression(
+    source: Source,
+    scope: Scope,
+    params: Sequence[Tuple[str, TypeTerm]],
+    text: str,
+    expected: Optional[TypeTerm] = None,
+) -> Term:
+    """Python text in the variables ``params`` as a term."""
+
+    source = replace(source, text=text, first_line=1)
+    try:
+        node = ast.parse(text, mode="eval").body
+    except SyntaxError:
+        raise source.error(f"{text!r} is not a Python expression") from None
+    run = _Run(source, scope, BOOL, {}, split=False)
+    env: Env = {n: Val(Var(n, _sort_name(t)), rigid(t)) for n, t in params}
+    return run.expr(node, env, expected).term
+
+
+def _sort_name(type_term: TypeTerm) -> Optional[str]:
+    return type_term.name if isinstance(type_term, TypeConst) else None
+
+
 @dataclass(frozen=True)
 class Statement:
     assumptions: Tuple[Tuple[Term, Term], ...]
@@ -1372,10 +1395,7 @@ def translate_statement(
     """A theorem's body as hypotheses and a goal. ``implies(p, q)`` makes
     ``p`` (each part of it, if it is an ``and``) a hypothesis."""
 
-    env: Env = {}
-    for name, type_term in params:
-        sort = type_term.name if isinstance(type_term, TypeConst) else None
-        env[name] = Val(Var(name, sort), rigid(type_term))
+    env: Env = {n: Val(Var(n, _sort_name(t)), rigid(t)) for n, t in params}
     run = _Run(source, scope, BOOL, {}, split=False)
     hypotheses: List[Term] = []
     body = [

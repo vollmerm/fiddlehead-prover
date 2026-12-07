@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import builtins
 import dataclasses
+import functools
 import inspect
 import sys
 import textwrap
@@ -22,7 +23,7 @@ import typing
 import warnings
 from collections import ChainMap
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeVar, overload
 
 from .. import tactics as _tactics
 from ..declare import ProofFailed, declare_datatype, define as _define, lemma as _lemma
@@ -32,6 +33,7 @@ from ..logic.formula import Eqn
 from ..notation import pretty, pretty_clause
 from ..parse import parse, parse_term
 from ..proof import Clause, ProofResult, clause_vars, prove as _prove
+from ..recursion import NotDecreasing, RecursionFailed, define_by_measure, find_calls, prove_by_calls
 from ..rewrite import Engine, NormalizationDiverged, builtin_rules, make_engine
 from ..session import ProofSession, TacticError
 from ..syntax import Fun, S, Term, TypeConst, TypeTerm, TypeVar as SortVar, Var, cons, eq, false, fn, if_
@@ -39,17 +41,23 @@ from ..syntax import nil, or_, zero
 from ..theory import Lemma, get_theorem_environment
 from ..validation import SortSignature
 from .translate import Definition, FunctionInfo, Source, Statement, TranslationError
-from .translate import translate_function, translate_statement
+from .translate import translate_expression, translate_function, translate_statement
 from .types import BOOL, NAT, ClassInfo, UnsupportedType, Values, from_annotation, ground, list_of
 from .types import to_python, tuple_names
 
 _C = TypeVar("_C", bound=Callable[..., Any])
 
-#: Facts about ``+`` and ``len`` on lists that every proof may use.
+#: Facts about lists that every proof may use.
 _LIST_LEMMAS = {
     "append-nil": "append(xs, nil) = xs",
     "append-assoc": "append(append(xs, ys), zs) = append(xs, append(ys, zs))",
     "length-append": "length(append(xs, ys)) = add(length(xs), length(ys))",
+}
+
+#: Facts about ``monus(n, i)``, which recursion that counts up needs.
+_COUNTING_LEMMAS = {
+    "sub-not-less": "lt(x, y) = false |- sub(y, x) = 0",
+    "sub-step": "lt(x, y) = true |- S(sub(y, S(x))) = sub(y, x)",
 }
 
 #: The same for operations declared on first use (``{}`` is the symbol).
@@ -79,13 +87,21 @@ class _Function:
     function: types.FunctionType
     source: Source
     namespace: Mapping[str, Any]
+    decreases: Optional[str] = None
 
     @property
     def name(self) -> str:
         return self.source.name
 
+    @property
+    def params(self) -> Tuple[str, ...]:
+        args = self.source.node.args
+        return tuple(a.arg for a in (*args.posonlyargs, *args.args))
+
     def same_source(self, other: "_Function") -> bool:
-        return ast.dump(self.source.node) == ast.dump(other.source.node)
+        return self.decreases == other.decreases and (
+            ast.dump(self.source.node) == ast.dump(other.source.node)
+        )
 
 
 def _read(function: Any, namespace: Mapping[str, Any]) -> _Function:
@@ -121,6 +137,8 @@ class _State:
         if "lib.list" not in self.engine.installed_theories:
             for name, text in _LIST_LEMMAS.items():
                 _lemma(self.engine, name, text)
+        for name, text in _COUNTING_LEMMAS.items():
+            _lemma(self.engine, name, text)
         self.functions: Dict[str, FunctionInfo] = {}
         self.definitions: Dict[str, List[Definition]] = {}
         self.uses: Dict[str, Dict[str, str]] = {}
@@ -409,7 +427,10 @@ class Module:
         self._theorems: Dict[str, "PyTheorem"] = {}
         self._current: Optional[_State] = None
         self._building: List[str] = []
-        self._proofs = 0
+        # Functions and proofs, oldest first. Showing that a function ends
+        # may take theorems that were proved before it was defined.
+        self._history: List[Tuple[str, str]] = []
+        self._calls: Dict[str, Dict[str, str]] = {}  # by function, as in _State.uses
 
     @property
     def engine(self) -> Engine:
@@ -420,7 +441,7 @@ class Module:
     @property
     def _state(self) -> _State:
         if self._current is None:
-            self._rebuild(frozenset())
+            self._rebuild()
         assert self._current is not None
         return self._current
 
@@ -432,22 +453,37 @@ class Module:
 
     # -- definitions -----------------------------------------------------------------
 
-    def define(self, function: _C) -> _C:
+    @overload
+    def define(self, function: _C) -> _C: ...
+
+    @overload
+    def define(self, *, decreases: str) -> Callable[[_C], _C]: ...
+
+    def define(self, function: Optional[_C] = None, *, decreases: Optional[str] = None) -> Any:
         """Translate ``function`` so that theorems can be proved about it.
 
         Returns the function unchanged. Raises :class:`TranslationError` if
-        it uses something unsupported, is not total, or does not recurse on
-        a part of one of its arguments.
+        it uses something unsupported, is not total, or may not terminate.
+        ``@define(decreases="len(xs) + len(ys)")`` gives a number that gets
+        smaller in every recursive call, where that is not found
+        automatically.
         """
 
+        if function is None:
+            return lambda f: self._add(f, _visible(2), decreases)
         return self._add(function, _visible(2))
 
-    def _add(self, function: _C, namespace: Mapping[str, Any]) -> _C:
+    def _add(
+        self, function: _C, namespace: Mapping[str, Any], decreases: Optional[str] = None
+    ) -> _C:
         entry = _read(function, namespace)
+        entry.decreases = decreases
         key, old = entry.name, self._functions.get(entry.name)
         state = self._state
         known = key in state.functions
-        previous_keys = dict(self._keys)
+        previous_keys, previous_history = dict(self._keys), list(self._history)
+        previous_calls = dict(self._calls)
+        theorems = [(t, dict(vars(t))) for t in self._theorems.values()]
         self._keys[function] = key
         self._functions[key] = entry
         try:
@@ -458,7 +494,9 @@ class Module:
                 except _Changed:
                     rebuild = True
             if rebuild:
-                self._rebuild(frozenset({key}), lambda new: self._compiled(new, key))
+                self._rebuild(key, lambda new: self._signature(entry, new))
+            elif not known:
+                self._record("function", key)
             self._compare_with_python(key)
         except BaseException:
             self._keys = previous_keys
@@ -466,8 +504,11 @@ class Module:
                 del self._functions[key]
             else:
                 self._functions[key] = old
-            if self._current is not state or state.partial or (key in state.functions) != known:
-                self._current = None
+            self._history, self._calls = previous_history, previous_calls
+            for theorem, fields in theorems:
+                vars(theorem).update(fields)
+            spoiled = state.partial or (key in state.functions) != known
+            self._current = None if spoiled else state
             raise
         return function
 
@@ -488,7 +529,7 @@ class Module:
         return True
 
     def _signature(self, entry: _Function, state: _State) -> Tuple[Tuple[str, ...], SortSignature]:
-        params = tuple(a.arg for a in (*entry.source.node.args.posonlyargs, *entry.source.node.args.args))
+        params = entry.params
         hints = _hints(entry)
         sorts = []
         for name in (*params, "return"):
@@ -516,9 +557,10 @@ class Module:
             info = FunctionInfo(key, state.fresh_symbol(key), params, signature)
             definitions, uses = translate_function(entry.source, _Names(self, state, entry), info)
             for definition in definitions:
-                self._check_recursion(entry, definition, info, state)
-            state.partial = True
-            for definition in definitions:
+                if definition.symbol == info.symbol and not self._is_structural(entry, definition, state):
+                    self._define_by_measure(entry, definition, info, state)
+                    continue
+                state.partial = True
                 try:
                     _define(
                         state.engine,
@@ -531,6 +573,7 @@ class Module:
                     raise entry.source.error(str(exc), entry.source.node) from exc
             state.functions[key] = info
             state.definitions[key], state.uses[key] = definitions, uses
+            self._calls[key] = uses
             state.partial = False
             return info
         except BaseException:
@@ -541,55 +584,145 @@ class Module:
         finally:
             self._building.pop()
 
-    def _check_recursion(
-        self, entry: _Function, definition: Definition, info: FunctionInfo, state: _State
-    ) -> None:
+    def _is_structural(self, entry: _Function, definition: Definition, state: _State) -> bool:
+        """Whether one argument gets smaller by taking a part of it."""
+
+        if entry.decreases is not None:
+            return False
         equations = tuple(Eqn(left, right) for left, right in definition.equations)
         try:
             state.logic._recursion_position(
                 definition.symbol, len(definition.signature.arg_sorts), equations
             )
         except K.KernelError:
+            return False
+        return True
+
+    def _define_by_measure(
+        self, entry: _Function, definition: Definition, info: FunctionInfo, state: _State
+    ) -> None:
+        params = list(zip(info.params, info.signature.arg_sorts))
+        measure = None
+        if entry.decreases is not None:
+            scope = _Names(self, state, entry)
+            measure = translate_expression(entry.source, scope, params, entry.decreases, NAT)
+        try:
+            define_by_measure(
+                state.engine,
+                definition.symbol,
+                definition.signature,
+                definition.equations,
+                [Var(n, t.name if isinstance(t, TypeConst) else None) for n, t in params],
+                measure,
+                precedence=state.next_precedence(),
+            )
+        except NotDecreasing as exc:
+            raise entry.source.error(self._explain(entry, exc, state), entry.source.node) from None
+        except RecursionFailed as exc:
+            state.partial = state.partial or definition.symbol in state.logic.sort_signatures
             raise entry.source.error(
-                "cannot see that the recursion ends: there must be one argument that gets "
-                "smaller in every recursive call, by taking a part of it such as xs[1:] or n - 1",
-                entry.source.node,
+                f"cannot see that the recursion ends: {exc}", entry.source.node
             ) from None
+        except BaseException:
+            state.partial = True
+            raise
+
+    def _explain(self, entry: _Function, failure: NotDecreasing, state: _State) -> str:
+        engine = state.engine
+        call = f"{entry.name}({', '.join(pretty(a, engine) for a in failure.call.args)})"
+        if entry.decreases is None and failure.refuted:
+            return (
+                "cannot see that the recursion ends: neither the size of an argument nor a sum "
+                f"of sizes gets smaller in every recursive call (such as {call}); "
+                'if something else does, say what: @define(decreases="...")'
+            )
+        goal = failure.goal.goal
+        assert isinstance(goal, Fun) and isinstance(goal.args[0], Fun)
+        small, large = goal.args[0].args
+        assert isinstance(small, Fun)
+        text = pretty_clause(
+            dataclasses.replace(failure.goal, goal=fn("lt")(small.args[0], large)), engine
+        )
+        if failure.refuted:
+            return f"{entry.decreases} does not get smaller in the call {call}: this is false\n      {text}"
+        return (
+            f"cannot see that the recursion ends: the call {call} needs\n      {text}\n"
+            "    If that is true, prove a theorem that implies it before this definition"
+        )
 
     # -- rebuilding ------------------------------------------------------------------------
 
-    def _dependents(self, uses: Mapping[str, Mapping[str, str]], changed: frozenset[str]) -> set[str]:
-        found = set(changed)
-        while True:
-            more = {k for k, u in uses.items() if k not in found and found & set(u.values())}
-            if not more:
-                return found
+    def _record(self, kind: str, name: str) -> None:
+        """Make ``name`` the newest function or proof."""
+
+        self._history = [item for item in self._history if item != (kind, name)]
+        self._history.append((kind, name))
+
+    def _depending_on(self, changed: str) -> set[str]:
+        """``changed`` and the functions that use it."""
+
+        calls = self._calls
+        found = {changed}
+        while more := {k for k, u in calls.items() if k not in found and found & set(u.values())}:
             found |= more
+        return found
 
     def _rebuild(
-        self, changed: frozenset[str], first: Optional[Callable[[_State], object]] = None
+        self,
+        changed: Optional[str] = None,
+        first: Optional[Callable[[_State], object]] = None,
     ) -> None:
-        """A new engine from the current sources. ``first`` is translated
-        before them, so its version of a datatype counts; a function that
-        does not translate any more is left out, with a warning."""
+        """A new engine from the current sources, in the order they came.
 
+        ``first`` runs before them, so its version of a datatype counts.
+        ``changed`` and whatever depends on it come last. A function other
+        than ``changed`` that does not translate any more is left out, with
+        a warning."""
+
+        affected = self._depending_on(changed) if changed is not None else set()
+
+        def is_affected(item: Tuple[str, str]) -> bool:
+            kind, name = item
+            if kind == "function":
+                return name in affected
+            return bool(affected & self._theorems[name]._uses())
+
+        items = [i for i in self._history if i[0] == "function" or i[1] in self._theorems]
+        if changed is not None:
+            items = [i for i in items if i != ("function", changed)]
+            items = [
+                *(i for i in items if not is_affected(i)),
+                ("function", changed),
+                *(i for i in items if is_affected(i)),
+            ]
+        self._history = items
         state = _State(self.libraries)
         building, self._building = self._building, []
+        self._current = state
+        finished = False
         try:
             if first is not None:
                 first(state)
-            for key in self._functions:
+            for kind, name in list(items):
+                if kind == "theorem":
+                    self._theorems[name]._restate(state, affected)
+                    continue
                 try:
-                    self._compiled(state, key)
+                    self._compiled(state, name)
                 except (ValueError, _Changed) as exc:
-                    warnings.warn(f"{key} no longer translates: {exc}", stacklevel=4)
+                    if name == changed:
+                        raise
+                    if state.partial:
+                        raise
+                    warnings.warn(f"{name} no longer translates: {exc}", stacklevel=5)
+            finished = True
         finally:
             self._building = building
-        self._current = state
-        affected = self._dependents(state.uses, changed)
-        # In the order they were proved: each proof may use the ones before.
-        for theorem in sorted(self._theorems.values(), key=lambda t: t._order):
-            theorem._restate(state, affected)
+            if not finished:
+                self._current = None
+        for name, theorem in self._theorems.items():
+            if ("theorem", name) not in items:
+                theorem._restate(state, affected)
 
     # -- running the Python functions ----------------------------------------------------------
 
@@ -701,7 +834,8 @@ class Module:
         try:
             new._translate(self._state)
         except _Changed:
-            self._rebuild(frozenset(), new._translate)
+            self._rebuild(None, new._signature)
+            new._translate(self._state)
         old = self._theorems.get(entry.name)
         if old is not None and old._state is new._state and old._statement == new._statement:
             old.entry = entry
@@ -710,7 +844,7 @@ class Module:
         if old is not None and old.proved:
             # The engine has the old statement as a lemma.
             del self._theorems[entry.name]
-            self._rebuild(frozenset())
+            self._rebuild()
             new._translate(self._state)
         self._theorems[entry.name] = new
         return new
@@ -763,7 +897,6 @@ class PyTheorem:
     _state: Optional[_State] = field(default=None, repr=False)
     _replay: Optional[Callable[[], object]] = field(default=None, repr=False)
     _note: str = field(default="", repr=False)
-    _order: int = field(default=0, repr=False)
 
     def __call__(self, *args: Any, **kwargs: Any) -> bool:
         return bool(self.entry.function(*args, **kwargs))
@@ -772,20 +905,30 @@ class PyTheorem:
     def name(self) -> str:
         return self.entry.name
 
-    def _translate(self, state: _State) -> None:
+    def _signature(self, state: _State) -> Tuple[TypeTerm, ...]:
         source = self.entry.source
         hints = _hints(self.entry)
-        params = []
-        for arg in (*source.node.args.posonlyargs, *source.node.args.args):
-            if arg.arg not in hints:
-                raise source.error(f"argument {arg.arg} needs a type annotation", source.node)
+        sorts = []
+        for name in self.entry.params:
+            if name not in hints:
+                raise source.error(f"argument {name} needs a type annotation", source.node)
             try:
-                params.append((arg.arg, from_annotation(hints[arg.arg], state, self.entry.namespace)))
+                sorts.append(from_annotation(hints[name], state, self.entry.namespace))
             except UnsupportedType as exc:
-                raise source.error(f"the type of argument {arg.arg}: {exc}", source.node) from None
-        self._sorts = tuple(sort for _, sort in params)
-        self._statement = translate_statement(source, _Names(self.module, state, self.entry), params)
+                raise source.error(f"the type of argument {name}: {exc}", source.node) from None
+        return tuple(sorts)
+
+    def _translate(self, state: _State) -> None:
+        self._sorts = self._signature(state)
+        params = list(zip(self.entry.params, self._sorts))
+        scope = _Names(self.module, state, self.entry)
+        self._statement = translate_statement(self.entry.source, scope, params)
         self._state = state
+
+    def _uses(self) -> set[str]:
+        """The functions the statement mentioned when last translated."""
+
+        return set(self._statement.uses.values()) if self._statement is not None else set()
 
     def _current(self) -> _State:
         state = self.module._state
@@ -820,7 +963,7 @@ class PyTheorem:
         self._current()
         assert self._statement is not None
         run = self.module._runnable(self.entry, self._statement.uses)
-        names = [a.arg for a in (*self.entry.source.node.args.posonlyargs, *self.entry.source.node.args.args)]
+        names = self.entry.params
         count = 0
         for _, arguments in self.module._inputs(self.entry, self._sorts, limit, seconds):
             if run(*arguments) is not True:
@@ -829,11 +972,18 @@ class PyTheorem:
         return count
 
     def prove(
-        self, induct: Optional[str] = None, by: Any = None, rewrite: bool = True, **options: Any
+        self,
+        induct: "str | Callable[..., Any] | None" = None,
+        by: Any = None,
+        rewrite: bool = True,
+        **options: Any,
     ) -> ProofResult:
-        """Prove the statement automatically, by induction on the argument
-        ``induct`` if given, or with the tactic ``by``. Raises
-        :class:`~fiddlehead.ProofFailed` if that fails.
+        """Prove the statement automatically, or with the tactic ``by``.
+        Raises :class:`~fiddlehead.ProofFailed` if that fails.
+
+        ``induct`` chooses the induction: an argument (``"xs"``), or a call
+        whose recursion to follow, given as text (``"merge(xs, ys)"``) or
+        as the function, for its first suitable call in the statement.
 
         Later proofs use the theorem to rewrite from left to right, where
         that simplifies; ``rewrite=False`` prevents this.
@@ -849,20 +999,64 @@ class PyTheorem:
             self._replay = lambda: self.prove(by=by, rewrite=rewrite)
             assert self.result is not None
             return self.result
-        if induct is not None:
-            variable = next((v for v in clause_vars(clause) if v.name == induct), None)
-            if variable is None:
-                raise ValueError(f"{self.name} has no argument {induct}")
-            options["var"] = variable
-        result = _prove(clause, state.engine, **options)
+        result = self._search(clause, state, induct, options)
         if not result or result.theorem is None:
             raise ProofFailed(self.name, result)
         for index, extra in enumerate(result.lemmas):
             self._register(f"{self.name}.speculated.{index}", extra, rewrite)
         self._accept(result, rewrite)
-        options.pop("var", None)
         self._replay = lambda: self.prove(induct=induct, rewrite=rewrite, **options)
         return result
+
+    def _search(
+        self, clause: Clause, state: _State, induct: Any, options: Dict[str, Any]
+    ) -> ProofResult:
+        engine = state.engine
+        calls = find_calls(clause, engine)
+        if isinstance(induct, str) and induct.isidentifier():
+            variable = next((v for v in clause_vars(clause) if v.name == induct), None)
+            if variable is None:
+                raise ValueError(f"{self.name} has no argument {induct}")
+            return _prove(clause, engine, **{**options, "var": variable})
+        if isinstance(induct, str):
+            params = list(zip(self.entry.params, self._sorts))
+            scope = _Names(self.module, state, self.entry)
+            call = translate_expression(self.entry.source, scope, params, induct)
+            if not isinstance(call, Fun):
+                raise ValueError(f"{induct} is not a call")
+            return prove_by_calls(clause, engine, call, **options)
+        attempts: List[Callable[[], ProofResult]] = [
+            functools.partial(prove_by_calls, clause, engine, c, **options) for c in calls
+        ]
+        if induct is not None:
+            key = self.module._key(induct)
+            if key is None:
+                raise ValueError(f"{getattr(induct, '__name__', induct)} is not defined with @define")
+            symbol = self.module._compiled(state, key).symbol
+            attempts = [a for a, c in zip(attempts, calls) if c.symbol == symbol]
+            if not attempts:
+                raise ValueError(f"{self.name} has no call to {key} with variables as arguments")
+        else:
+            # A function defined by a measure says best how to do induction;
+            # otherwise start with ordinary induction.
+            special = sum(engine.logic.definitions[c.symbol].recursive_position is None for c in calls)
+            attempts = attempts[: special + 2]
+            attempts.insert(special, lambda: _prove(clause, engine, **options))
+        failure: Optional[ProofResult] = None
+        problem: Optional[RecursionFailed] = None
+        for attempt in attempts:
+            try:
+                result = attempt()
+            except RecursionFailed as exc:
+                problem = problem or exc
+                continue
+            if result:
+                return result
+            if failure is None:
+                failure = result
+        if failure is None:
+            raise problem or ValueError(f"no induction applies to {self.name}")
+        return failure
 
     def session(self) -> ProofSession:
         """Start an interactive proof; finish it with :meth:`qed`."""
@@ -905,8 +1099,7 @@ class PyTheorem:
         assert result.theorem is not None
         self._register(self.name, result.theorem, rewrite)
         self.result, self._theorem, self._note = result, result.theorem, ""
-        self.module._proofs += 1
-        self._order = self.module._proofs
+        self.module._record("theorem", self.name)
 
     def _register(self, name: str, theorem: K.Theorem, rewrite: bool) -> None:
         engine = self._current().engine
@@ -925,6 +1118,7 @@ class PyTheorem:
 
         had_proof, replay = self._theorem is not None, self._replay
         self.result = self._theorem = self._session = self._replay = None
+        before = self._uses()
         self._statement = None
         try:
             self._translate(state)
@@ -932,16 +1126,19 @@ class PyTheorem:
             self._note = str(exc)
             return
         assert self._statement is not None
-        about = changed & set(self._statement.uses.values())
+        about = changed & (before | self._uses())
         if not had_proof or replay is None:
             return
         if about:
             self._note = f"{', '.join(sorted(about))} changed since it was proved"
             return
+        history = self.module._history
         try:
             replay()
         except ValueError as exc:
             self._note = f"its proof no longer works: {exc}"
+        finally:
+            self.module._history = history  # this is not a new proof
 
     def __str__(self) -> str:
         theorem = self.theorem

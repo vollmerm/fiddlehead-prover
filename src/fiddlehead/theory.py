@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from fnmatch import fnmatch
 from types import ModuleType
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence, Tuple
 
 from .syntax import TypeTerm
 
@@ -83,6 +83,9 @@ from .syntax import (
     zero,
 )
 from .validation import _validate_clause_sorts, _validate_rule_sorts
+
+if TYPE_CHECKING:
+    from .relation import Relation
 
 
 class RuleSource(Enum):
@@ -173,6 +176,9 @@ class Theory:
       ``(axiom-name, sort, ((symbol, recursive_positions), ...))``.
     * ``notations`` are written forms for terms (see
       :mod:`fiddlehead.notation`); they affect only parsing and printing.
+    * ``relations`` describe relations declared by inference rules (see
+      :mod:`fiddlehead.relation`); their datatypes and checkers are among
+      ``datatypes`` and ``definitions``.
     """
 
     name: str
@@ -191,6 +197,7 @@ class Theory:
     comm: Tuple[str, ...] = ()
     default_scopes: Tuple[str, ...] = ()
     notations: Tuple[NotationDecl, ...] = ()
+    relations: Tuple["Relation", ...] = ()
 
     def __post_init__(self) -> None:
         for attr in (
@@ -205,6 +212,7 @@ class Theory:
             "comm",
             "default_scopes",
             "notations",
+            "relations",
         ):
             object.__setattr__(self, attr, tuple(getattr(self, attr)))
         for attr in ("sort_arities", "sort_signatures", "precedence"):
@@ -739,6 +747,7 @@ class TheoryBuilder:
         self._assoc: list[str] = []
         self._comm: list[str] = []
         self._notations: list[NotationDecl] = []
+        self._relations: list["Relation"] = []
 
     def datatype(
         self,
@@ -855,6 +864,30 @@ class TheoryBuilder:
         self._comm.append(op)
         return self
 
+    def relation(
+        self,
+        name: str,
+        arg_sorts: Sequence[object],
+        rules: Sequence[Tuple[str, str]],
+        signatures: Optional[Engine] = None,
+        derivation: Optional[str] = None,
+    ) -> "TheoryBuilder":
+        """A relation defined by inference rules, each ``(name, text)`` with
+        ``text`` a clause ``premises |- conclusion`` (see
+        :mod:`fiddlehead.relation`). Declares a datatype of derivations
+        (``derivation``, by default the capitalized name + ``Deriv``) and a
+        checker ``name(d, args..)``. ``signatures`` parses the rules; by
+        default, the theories this one depends on and the theory so far."""
+
+        from .relation import declare_relation
+
+        if signatures is None:
+            from .lib import library_theories
+
+            signatures = signature_engine(*library_theories(*self.depends_on), self)
+        declare_relation(self, name, arg_sorts, rules, signatures, derivation)
+        return self
+
     def build(self) -> Theory:
         return Theory(
             name=self.name,
@@ -870,6 +903,7 @@ class TheoryBuilder:
             assoc=tuple(self._assoc),
             comm=tuple(self._comm),
             notations=tuple(self._notations),
+            relations=tuple(self._relations),
         )
 
 
@@ -902,6 +936,8 @@ def signature_engine(*sources: "Theory | TheoryBuilder") -> Engine:
             engine.sort_arities[dt.name] = len(dt.params)
         for symbol, signature in theory.all_signatures().items():
             engine.register_sort_signature(symbol, signature)
+        for decl in theory.notations:
+            engine.notation.add(decl)
     return engine
 
 
@@ -1192,6 +1228,8 @@ def _install_theory_impl(
     engine.ground_cache.clear()
     for decl in theory.notations:
         engine.notation.add(decl)
+    for relation in theory.relations:
+        env.relations[relation.name] = relation
 
     if activate_scopes:
         for scope in activated:
@@ -1282,6 +1320,7 @@ class TheoremEnvironment:
         self.named_rules: Dict[str, NamedRuleInfo] = {}
         self.scoped_rule_sets: Dict[str, list[str]] = {}
         self.active_scopes: set[str] = set()
+        self.relations: Dict[str, "Relation"] = {}
 
     @property
     def logic(self) -> K.LogicEnv:

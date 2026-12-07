@@ -544,6 +544,77 @@ the scope the same way you manage lemma rewrites and non-recursive definitions.
 3. Prove properties of the new function with `prove(...)`, rendering
    `result.trace` when you want to inspect the search
 
+## Relations defined by inference rules
+
+A relation such as big-step evaluation is declared in a theory by its
+rules. Each rule is a clause: premises and side conditions before `|-`, the
+conclusion after it, all written without derivations:
+
+```python
+from fiddlehead.lib.state import STATE
+from fiddlehead.theory import TheoryBuilder
+
+tb = TheoryBuilder("my.bigstep", depends_on=("lang.imp", "lib.bool"))
+tb.relation("ceval", ["Com", STATE, STATE], [
+    ("E_Skip", "ceval(skip, s, s)"),
+    ("E_Assign", "ceval(assign(x, a), s, put(s, x, eval_a(a, s)))"),
+    ("E_Seq", "ceval(c1, s, m), ceval(c2, m, t) |- ceval(c1; c2, s, t)"),
+    ("E_IfTrue", "eval_b(b, s) = true, ceval(c1, s, t) |- ceval(if b then c1 else c2 end, s, t)"),
+    ("E_IfFalse", "eval_b(b, s) = false, ceval(c2, s, t) |- ceval(if b then c1 else c2 end, s, t)"),
+    ("E_WhileFalse", "eval_b(b, s) = false |- ceval(while b do c end, s, s)"),
+    ("E_WhileTrue", "eval_b(b, s) = true, ceval(c, s, m), ceval(while b do c end, m, t)"
+                    " |- ceval(while b do c end, s, t)"),
+])
+install_library(engine, "lang.imp", "lib.bool")
+install_theory(engine, tb.build())
+```
+
+Nothing new goes into the kernel. The declaration adds a datatype of
+derivations, `CevalDeriv`, with one constructor per rule; each constructor
+holds the values of the rule's variables and one derivation per premise. It
+also adds a checker `ceval(d, c, s, t)`, defined by recursion on `d`, which
+is true when `d` derives `ceval(c, s, t)`.
+
+In statements, the hypothesis `ceval(d, c, s, t) = true` says the judgment
+holds. Induction on `d` is rule induction, and `cases("d")` is inversion.
+Determinism, for example, is proved automatically:
+
+```python
+prove(parse("ceval(d1, c, s, t1) = true, ceval(d2, c, s, t2) = true |- t1 = t2", engine), engine)
+```
+
+To show that a judgment holds, build a derivation with `derive`. Write the
+judgment without a derivation, with any hypotheses before `|-`:
+
+```python
+program = "x := 3; y := 0; while x != 0 do y := y + x; x := x - 1 end"
+session = derive(f"ceval({program}, empty, t)", engine, find=["t"])
+session.auto()            # search: try hypotheses, then each rule in order
+session.qed()             # builds session.derivation and session.theorem
+session.found["t"]        # the final state
+
+session = derive("ceval(d, c, s, t) = true |- ceval(skip; c, s, t)", engine)
+session.rule("E_Seq")     # goals: ceval(skip, s, ?m_5), ceval(c, ?m_5, t)
+session.rule("E_Skip")    # fills the hole: ?m_5 is s
+session.assumption()      # ceval(c, s, t) is the hypothesis d
+session.qed()             # derivation E_Seq(skip, c, s, t, s, E_Skip(s), d)
+```
+
+`rule(name)` proves the first goal by that rule; its premises become the
+new goals. Rule variables that the conclusion doesn't fix become holes
+(`?m_5`), which later steps fill in; you can also give them,
+`rule("E_Seq", m="put(empty, 0, 1)")`. Side conditions such as
+`eval_b(b, s) = true` are proved from the hypotheses as soon as they have
+no holes. A rule that doesn't apply raises `DerivationError` and leaves the
+session unchanged, and `undo()` takes back a step. `find` names variables of
+the judgment that the derivation should fill in. At `qed()`, the prover
+checks the finished derivation, so `session.theorem` is an ordinary kernel
+theorem `hyps |- ceval(D, ...) = true`.
+
+In rules, write program syntax for commands, but `assign(x, a)` for
+assignment: inside `x := a`, names are program variables. Premises may use
+the relation itself or relations declared earlier in the same theory.
+
 ## What to read next
 
 - `README.md` for the shortest project overview

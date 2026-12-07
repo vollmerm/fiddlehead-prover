@@ -8,7 +8,7 @@ library introduces no axioms. Install by name; dependencies come first::
     install_library(engine, "lang.hoare")
 """
 
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from ..rewrite import Engine
 from ..theory import Theory, install_theory, list_theory, map_theory, nat_theory
@@ -52,6 +52,30 @@ def _registry() -> Dict[str, Tuple[Tuple[str, ...], Callable[[], Optional[Theory
     }
 
 
+def library_theories(*names: str) -> List[Theory]:
+    """The library theories ``names`` and those they depend on, dependencies
+    first (names that are not libraries are skipped)."""
+
+    registry = _registry()
+    out: List[Theory] = []
+    seen: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in seen or name not in registry:
+            return
+        seen.add(name)
+        deps, make = registry[name]
+        for dep in deps:
+            visit(dep)
+        theory = make()
+        if theory is not None:
+            out.append(theory)
+
+    for name in names:
+        visit(name)
+    return out
+
+
 def install_library(engine: Engine, *names: str) -> None:
     """Install library theories (and their dependencies) into ``engine``."""
 
@@ -75,4 +99,4 @@ def install_library(engine: Engine, *names: str) -> None:
         install(name)
 
 
-__all__ = ["install_library"]
+__all__ = ["install_library", "library_theories"]

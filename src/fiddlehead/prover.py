@@ -98,6 +98,7 @@ from .rule_classes import (
     forward_chaining_rule_class,
     rewrite_rule_class,
 )
+from .relation import DerivationError, DerivationSession, derive
 from .session import ProofSession, TacticError
 from .syntax import (
     App,
@@ -257,4 +258,8 @@ __all__ = [
     # interactive sessions
     "ProofSession",
     "TacticError",
+    # relations defined by inference rules
+    "derive",
+    "DerivationSession",
+    "DerivationError",
 ]

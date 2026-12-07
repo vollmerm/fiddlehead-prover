@@ -97,6 +97,10 @@ def _score_variable(var: Var, clause: Clause, engine: Engine) -> int:
     if _is_at_recursive_position(var, clause, engine):
         score += 8
 
+    # ``count(y, isort(xs))`` can only be unfolded by cases on ``xs``.
+    if var in _recursion_vars(clause.goal, engine):
+        score += 8
+
     if _appears_in_measure_function(var, clause):
         score += 5
 

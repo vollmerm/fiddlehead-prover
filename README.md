@@ -19,6 +19,8 @@ Fiddlehead works with first-order terms and equality goals. It can:
   `x := x + 1; while x != a do ... end`; see [`docs/notation.md`](docs/notation.md))
 - show goals, theorems, proof results, and Hoare triples formatted in
   Jupyter notebooks ([`docs/notebooks.md`](docs/notebooks.md))
+- prove theorems about ordinary recursive Python functions
+  ([`docs/python-functions.md`](docs/python-functions.md))
 - explain failed proofs: counterexamples, stuck goals, and suggested lemmas
   (which it can also prove for you with `speculate=1`)
 - verify small imperative programs with Hoare logic, and a compiler from
